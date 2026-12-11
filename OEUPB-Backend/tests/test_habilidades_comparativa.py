@@ -149,6 +149,28 @@ class TestHabilidadesComparativa(unittest.TestCase):
         response = self.client.get("/api/ia/habilidades-comparativa")
         self.assertEqual(response.status_code, 401)
 
+    def test_comparativa_contempla_evolucion_en_m5_y_momentos_sin_encuesta(self):
+        # Caso 1: Estable entre M0 (25%) y M1 (25%), pero crece con fuerza en M5 (75%)
+        textos_m5 = {
+            0: ["Planeación estratégica", "Trabajo en equipo", "Trabajo en equipo", "Trabajo en equipo"],
+            1: ["Planeación estratégica", "Trabajo en equipo", "Trabajo en equipo", "Trabajo en equipo"],
+            5: ["Planeación estratégica", "Planeación estratégica", "Planeación estratégica", "Trabajo en equipo"],
+        }
+        res_m5 = comparar_habilidades_temporales(textos_m5, top_n=10)
+        por_hab = {r["habilidad"]: r for r in res_m5["comparativa"]}
+        self.assertEqual(por_hab["Planeación estratégica"]["delta_m1_m0"], 0.0)
+        self.assertEqual(por_hab["Planeación estratégica"]["tendencia"], "crece")
+
+        # Caso 2: Cohorte recién graduada (solo M0 cargado, M1 y M5 vacíos) -> no debe marcar falso descenso
+        solo_m0 = {
+            0: ["Liderazgo y trabajo en equipo", "Liderazgo"],
+            1: [],
+            5: [],
+        }
+        res_m0 = comparar_habilidades_temporales(solo_m0, top_n=10)
+        for fila in res_m0["comparativa"]:
+            self.assertEqual(fila["tendencia"], "estable")
+
 
 if __name__ == "__main__":
     unittest.main()

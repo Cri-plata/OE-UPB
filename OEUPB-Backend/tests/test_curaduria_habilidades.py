@@ -13,6 +13,7 @@ from infrastructure.database import Base, get_db
 from domain.models import Sede, Usuario
 from application.auth_service import create_access_token
 from application.ia_service import (
+    analizar_habilidades_demandadas,
     extraer_habilidades_por_respuesta,
     _extraer_emergentes_tfidf,
     invalidar_cache_taxonomia,
@@ -141,6 +142,87 @@ class TestCuraduriaHabilidades(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.coord_token}"},
         )
         self.assertEqual(del_resp.status_code, 200)
+
+    def test_descartar_termino_con_tildes_y_en_fallback_python(self):
+        from unittest.mock import patch
+        import application.ia_service as ia_mod
+
+        resp = self.client.post(
+            "/api/ia/habilidades/curar",
+            json={
+                "termino_original": "Práctica universitaria",
+                "etiqueta_canonica": "Ruido práctica",
+                "tipo": "dura",
+                "variantes": ["Pasantías internas", "Relleno"],
+                "estado": "descartada",
+            },
+            headers={"Authorization": f"Bearer {self.coord_token}"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        # Texto ya preprocesado (sin tildes, minúsculas) como llega desde el pipeline
+        textos_res = [
+            "practica universitaria terraform",
+            "pasantias internas pasantia interna terraform",
+        ]
+        emergentes_sklearn = _extraer_emergentes_tfidf(textos_res, top_n=10)
+        terminos_sklearn = [e["termino"] for e in emergentes_sklearn]
+        self.assertNotIn("practica universitaria", terminos_sklearn)
+        self.assertNotIn("pasantias internas", terminos_sklearn)
+        self.assertIn("terraform", terminos_sklearn)
+
+        # Si el único texto contiene exclusivamente unigramas descartados/stopwords, debe devolver [] sin caer al fallback
+        self.assertEqual(_extraer_emergentes_tfidf(["relleno considerar"], top_n=5), [])
+
+        # En modo fallback Python (sin TfidfVectorizer), también debe respetar las stopwords dinámicas
+        with patch.object(ia_mod, "TfidfVectorizer", None):
+            emergentes_fb = _extraer_emergentes_tfidf(textos_res, top_n=10)
+            terminos_fb = [e["termino"] for e in emergentes_fb]
+            self.assertNotIn("practica universitaria", terminos_fb)
+            self.assertNotIn("pasantias internas", terminos_fb)
+            self.assertIn("terraform", terminos_fb)
+
+    def test_residual_combina_mascaras_de_pasada_lema_y_cruda(self):
+        # Curamos una variante plural cuyo lema difiere de su forma cruda o viceversa,
+        # junto a "soluciones a problemas" (que solo coincide en la pasada lematizada: "solucion problema")
+        # y "estadística" (que spaCy lematiza a "estadistico", coincidiendo solo en la pasada cruda).
+        textos = [
+            "Aplicamos soluciones a problemas complejos con estadística descriptiva y terraform",
+            "Generamos soluciones a problemas reales mediante estadística aplicada y terraform",
+        ]
+        res = analizar_habilidades_demandadas(textos, top_emergentes=15)
+        reconocidas = {h["habilidad"] for h in res["habilidades_reconocidas"]}
+        self.assertIn("Resolución de problemas", reconocidas)
+        self.assertIn("Análisis de datos", reconocidas)
+
+        emergentes_str = " ".join(e["termino"] for e in res["candidatas_emergentes"])
+        # Ninguno de los tokens de habilidades ya reconocidas debe fugarse al TF-IDF
+        self.assertNotIn("solucion", emergentes_str)
+        self.assertNotIn("soluciones", emergentes_str)
+        self.assertNotIn("problema", emergentes_str)
+        self.assertNotIn("problemas", emergentes_str)
+        self.assertNotIn("estadistica", emergentes_str)
+        self.assertNotIn("estadistico", emergentes_str)
+        self.assertIn("terraform", emergentes_str)
+
+    def test_emergentes_filtra_respuestas_vacias_y_prioriza_recurrencia(self):
+        textos = [
+            "No aplica",
+            "Ninguno",
+            "Ninguna por el momento",
+            "Sin comentarios adicionales",
+            "excwl",  # error de tipeo aislado de 1 sola palabra (TF-IDF L2 = 1.0)
+            "Manejo diario de terraform en despliegues regionales",
+            "Implementación continua con terraform en infraestructura",
+            "Automatización operativa apoyada en terraform corporativo",
+            "Operación técnica mediante terraform multiambiente",
+        ]
+        res = analizar_habilidades_demandadas(textos, top_emergentes=10)
+        terminos = [e["termino"] for e in res["candidatas_emergentes"]]
+        for vacio in ("aplicar", "aplica", "ninguno", "ninguna", "momento", "comentario"):
+            self.assertNotIn(vacio, terminos)
+        self.assertTrue(terminos, "Debe sugerir términos emergentes válidos")
+        self.assertEqual(terminos[0], "terraform")
 
 
 if __name__ == "__main__":

@@ -152,6 +152,46 @@ def extraer_textos_libres_encuesta(
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. PREPROCESAMIENTO DE TEXTO (Paso 1 aprobado)
 # ─────────────────────────────────────────────────────────────────────────────
+_MARCADORES_ANONIMIZACION = re.compile(r"\[(?:PERSONA|CORREO|DATO_NUMERICO)\]", re.I)
+
+_REEMPLAZOS_TECNICOS = [
+    (re.compile(r"(?:^|(?<=\W))[cC]\+\+(?=$|\W)"), " cpp "),
+    (re.compile(r"(?:^|(?<=\W))[cC]#(?=$|\W)"), " csharp "),
+    (re.compile(r"(?:^|(?<=\W))[fF]#(?=$|\W)"), " fsharp "),
+    (re.compile(r"(?:^|(?<=\W))(?:asp)?\.net\b", re.I), " dotnet "),
+    (re.compile(r"\bnode\.?js\b", re.I), " nodejs "),
+    (re.compile(r"\bnext\.?js\b", re.I), " nextjs "),
+    (re.compile(r"\breact\.?js\b", re.I), " reactjs "),
+    (re.compile(r"\bvue\.?js\b", re.I), " vuejs "),
+    (re.compile(r"\b(?:ui\s*/\s*ux|ux\s*/\s*ui)\b", re.I), " diseno ui diseno ux "),
+    (re.compile(r"\br\s*studio\b", re.I), " rstudio "),
+    (
+        re.compile(
+            r"\b(?P<ctx>lenguaje|programaci[oó]n|estad[ií]stic[ao]|datos|python|sql|spss|sas)"
+            r"(?P<con>\s+(?:en\s+|y\s+|e\s+|o\s+|con\s+)?)r\b",
+            re.I,
+        ),
+        r"\g<ctx>\g<con>rstats",
+    ),
+    (re.compile(r"\br(?P<con>\s+y\s+(?:python|sql|rstudio))\b", re.I), r"rstats\g<con>"),
+    (
+        re.compile(
+            r"\b(?P<ctx>lenguaje|programaci[oó]n)(?P<con>\s+(?:en\s+)?)c\b(?!\s*[+#])",
+            re.I,
+        ),
+        r"\g<ctx>\g<con>clang",
+    ),
+]
+
+
+def _normalizar_tokens_tecnicos(texto: str) -> str:
+    """Preserva tecnologías con símbolos (+, #, ., /) o siglas de 1 letra en contexto técnico."""
+    res = texto
+    for patron, reemplazo in _REEMPLAZOS_TECNICOS:
+        res = patron.sub(reemplazo, res)
+    return res
+
+
 def _quitar_tildes(texto: str) -> str:
     """Elimina marcas diacríticas (tildes) conservando la letra base."""
     texto = unicodedata.normalize("NFD", texto)
@@ -168,7 +208,9 @@ def _preprocesar_dual(texto: str) -> Tuple[str, str]:
     if not texto or not isinstance(texto, str):
         return "", ""
 
-    texto_strip = re.sub(r"[_\-]+", " ", texto.strip())
+    texto_sin_pii = _MARCADORES_ANONIMIZACION.sub(" ", texto)
+    texto_tec = _normalizar_tokens_tecnicos(texto_sin_pii)
+    texto_strip = re.sub(r"[_\-/]+", " ", texto_tec.strip())
     if not texto_strip:
         return "", ""
 
@@ -292,7 +334,7 @@ TAXONOMIA_HABILIDADES_BRUTA: Dict[str, Dict] = {
     },
     "Análisis de datos": {
         "tipo": "dura",
-        "variantes": ["análisis de datos", "ciencia de datos", "business intelligence", "power bi", "estadística"]
+        "variantes": ["análisis de datos", "ciencia de datos", "business intelligence", "power bi", "powerbi", "estadística", "rstudio", "rstats"]
     },
     "Inglés / Segundo idioma": {
         "tipo": "dura",
@@ -328,7 +370,12 @@ TAXONOMIA_HABILIDADES_BRUTA: Dict[str, Dict] = {
     },
     "Programación y desarrollo": {
         "tipo": "dura",
-        "variantes": ["programación", "desarrollo de software", "python", "java", "javascript", "código", "desarrollo web", "backend", "frontend"]
+        "variantes": [
+            "programación", "desarrollo de software", "python", "java", "javascript", "typescript",
+            "código", "desarrollo web", "backend", "frontend",
+            "c#", "csharp", "c++", "cpp", "f#", "fsharp", ".net", "dotnet",
+            "node.js", "nodejs", "react", "reactjs", "angular", "vue", "vuejs", "nextjs", "clang",
+        ]
     },
     "Bases de datos y SQL": {
         "tipo": "dura",
@@ -340,7 +387,7 @@ TAXONOMIA_HABILIDADES_BRUTA: Dict[str, Dict] = {
     },
     "Diseño gráfico y multimedia": {
         "tipo": "dura",
-        "variantes": ["diseño gráfico", "illustrator", "photoshop", "edición de video", "diseño ui", "diseño ux", "multimedia"]
+        "variantes": ["diseño gráfico", "illustrator", "photoshop", "edición de video", "diseño ui", "diseño ux", "ui/ux", "figma", "multimedia"]
     },
     "Machine Learning e IA": {
         "tipo": "dura",
@@ -393,7 +440,7 @@ def _compilar_taxonomia() -> Tuple[Dict[str, List[str]], Dict[str, str], list]:
         tipos_habilidad[etiqueta] = config["tipo"]
         vars_limpias = set()
         for variante in config["variantes"]:
-            variante_norm = re.sub(r"[_\-]+", " ", variante)
+            variante_norm = re.sub(r"[_\-/]+", " ", _normalizar_tokens_tecnicos(variante))
             # Forma lematizada (pipeline completo con spaCy)
             v_prep = preprocesar_texto(variante_norm)
             if v_prep:
@@ -488,12 +535,15 @@ def _extraer_habilidades_y_residual(texto_preprocesado: str) -> Tuple[Set[str], 
 # 6. EXTRACCIÓN TF-IDF DE HABILIDADES EMERGENTES (Paso 4 aprobado)
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Stopwords de discurso/contexto propias de encuestas de egresados
+# Stopwords de discurso/contexto y respuestas vacías propias de encuestas de egresados
 _STOPWORDS_ENCUESTA = [
     "considerar", "faltar", "exigir", "requerir", "necesitar", "aprender",
     "deber", "tener", "dar", "hacer", "solicitar", "necesario", "solido",
     "mayor", "bueno", "ano", "actual", "especialmente", "ejercicio",
     "profesional", "preparacion", "conocimiento", "ambito", "trabajo",
+    "correo", "celular", "telefono",
+    "ninguno", "ninguna", "ningun", "aplicar", "aplica", "comentario",
+    "sugerencia", "observacion", "momento", "adicional", "excelente", "gracias",
 ]
 
 _STOPWORDS_DINAMICAS: Set[str] = set()
@@ -503,8 +553,8 @@ _TAXONOMIA_BASE: Dict[str, Dict] = copy.deepcopy(TAXONOMIA_HABILIDADES_BRUTA)
 _FIRMA_CURADURIAS: Optional[str] = None
 
 
-def invalidar_cache_taxonomia():
-    """Invalida la taxonomía compilada; la próxima sincronización la reconstruye desde la base."""
+def _limpiar_patrones_compilados():
+    """Limpia únicamente las estructuras compiladas y la caché de extracción por texto."""
     global _TAXONOMIA_PREP, _TIPOS_HABILIDAD, _PATRONES_COMPILADOS, _FIRMA_CURADURIAS
     _TAXONOMIA_PREP = None
     _TIPOS_HABILIDAD = None
@@ -513,13 +563,36 @@ def invalidar_cache_taxonomia():
     _extraer_habilidades_cached.cache_clear()
 
 
+def invalidar_cache_taxonomia():
+    """Restaura la taxonomía base en memoria e invalida patrones compilados."""
+    TAXONOMIA_HABILIDADES_BRUTA.clear()
+    TAXONOMIA_HABILIDADES_BRUTA.update(copy.deepcopy(_TAXONOMIA_BASE))
+    _STOPWORDS_DINAMICAS.clear()
+    _limpiar_patrones_compilados()
+
+
+def _formas_stopword_dinamica(termino: str) -> Set[str]:
+    """Genera las variantes normalizadas (con/sin tildes, espacios y lema) de un término descartado."""
+    if not termino or not termino.strip():
+        return set()
+    t_low = termino.lower().strip()
+    t_sin_tildes = _quitar_tildes(t_low)
+    t_espacios = re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", t_sin_tildes)).strip()
+    t_lema, t_crudo = _preprocesar_dual(termino)
+    return {f for f in (t_low, t_sin_tildes, t_espacios, t_lema, t_crudo) if f}
+
+
+def _es_termino_descartado(termino: str, stopwords_set: Set[str]) -> bool:
+    """Verifica si un n-grama o cualquiera de sus palabras componentes fue descartado."""
+    return termino in stopwords_set or any(w in stopwords_set for w in termino.split())
+
+
 def _aplicar_curaduria(termino_original: str, etiqueta_canonica: str, tipo: str, variantes: List[str], estado: str):
     """Integra una curaduría en la taxonomía en memoria (IA-15), sin recompilar.
 
     'aprobada' agrega o amplía la categoría canónica; 'descartada' la añade a las
-    stopwords dinámicas para que TF-IDF no la vuelva a sugerir.
+    stopwords dinámicas (incluyendo formas sin tildes y lematizadas) para que TF-IDF no la vuelva a sugerir.
     """
-    term_limpio = termino_original.lower().strip()
     if estado == "aprobada":
         vars_unificadas = list(set([termino_original, etiqueta_canonica] + (variantes or [])))
         if etiqueta_canonica in TAXONOMIA_HABILIDADES_BRUTA:
@@ -530,13 +603,16 @@ def _aplicar_curaduria(termino_original: str, etiqueta_canonica: str, tipo: str,
                 "tipo": tipo if tipo in ("blanda", "dura") else "dura",
                 "variantes": vars_unificadas,
             }
-        _STOPWORDS_DINAMICAS.discard(term_limpio)
         for v in vars_unificadas:
-            _STOPWORDS_DINAMICAS.discard(v.lower().strip())
+            _STOPWORDS_DINAMICAS.difference_update(_formas_stopword_dinamica(v))
     elif estado == "descartada":
-        _STOPWORDS_DINAMICAS.add(term_limpio)
-        for v in (variantes or []):
-            _STOPWORDS_DINAMICAS.add(v.lower().strip())
+        for v in [termino_original] + (variantes or []):
+            _STOPWORDS_DINAMICAS.update(_formas_stopword_dinamica(v))
+
+
+def obtener_firma_curadurias() -> str:
+    """Devuelve la firma vigente de curadurías en memoria ('base' si aún no se ha sincronizado)."""
+    return _FIRMA_CURADURIAS or "base"
 
 
 def sincronizar_curadurias_bd(db) -> str:
@@ -561,7 +637,7 @@ def sincronizar_curadurias_bd(db) -> str:
     _STOPWORDS_DINAMICAS.clear()
     for c in curadas:
         _aplicar_curaduria(c.termino_original, c.etiqueta_canonica, c.tipo, c.variantes or [], c.estado)
-    invalidar_cache_taxonomia()
+    _limpiar_patrones_compilados()
     _FIRMA_CURADURIAS = firma
     return firma
 
@@ -571,41 +647,45 @@ def _extraer_emergentes_tfidf(textos_residuales: List[str], top_n: int = 15) -> 
     Aplica TF-IDF con ngram_range=(1,2) sobre los textos residuales (ya libres de
     habilidades reconocidas) para descubrir términos emergentes no catalogados.
 
-    Filtra ruido sintáctico con stopwords de relleno de encuestas y términos descartados por curaduría.
+    Opera directamente sobre la matriz dispersa CSR para evitar picos de memoria RAM
+    y pondera el ranking por recurrencia documental log2(1 + df).
     Retorna lista de dicts: [{"termino": str, "score_tfidf": float, "frecuencia_documentos": int}]
     """
-    # Filtrar textos vacíos
-    textos_validos = [t for t in textos_residuales if t.strip()]
+    # Filtrar textos vacíos y limpiar cualquier marcador de anonimización remanente
+    textos_validos = [_MARCADORES_ANONIMIZACION.sub(" ", _quitar_tildes(t.lower())).strip() for t in textos_residuales if t and t.strip()]
+    textos_validos = [t for t in textos_validos if t]
     if not textos_validos:
         return []
 
-    todas_stopwords = list(set(_STOPWORDS_ENCUESTA) | _STOPWORDS_DINAMICAS)
+    todas_stopwords_set = set(_STOPWORDS_ENCUESTA) | _STOPWORDS_DINAMICAS
+    unigram_stopwords = [s for s in todas_stopwords_set if " " not in s]
 
     if TfidfVectorizer is not None:
         try:
             vectorizer = TfidfVectorizer(
                 ngram_range=(1, 2),
                 token_pattern=r"(?u)\b\w+\b",
-                stop_words=todas_stopwords,
+                stop_words=unigram_stopwords,
                 min_df=1,
             )
             X = vectorizer.fit_transform(textos_validos)
             feature_names = vectorizer.get_feature_names_out()
-            matriz = X.toarray()
 
-            # Score máximo que alcanza cada término en los documentos
-            scores_max = matriz.max(axis=0)
-            # Frecuencia documental (en cuántas respuestas aparece)
-            doc_freq = (matriz > 0).sum(axis=0)
+            # Operar en disperso sin X.toarray()
+            scores_max = np.asarray(X.max(axis=0).todense()).ravel()
+            scores_sum = np.asarray(X.sum(axis=0)).ravel()
+            doc_freq = np.bincount(X.indices, minlength=X.shape[1])
+            es_recurrente = (doc_freq >= 2).astype(int)
 
-            # Ordenar por score descendente
-            ranking = np.argsort(scores_max)[::-1]
+            # Priorizar términos recurrentes (df >= 2) y mayor peso TF-IDF acumulado en el corpus
+            ranking = np.lexsort((scores_max, doc_freq, scores_sum, es_recurrente))[::-1]
 
             emergentes = []
             for idx in ranking:
+                if scores_max[idx] <= 0:
+                    continue
                 term = str(feature_names[idx])
-                # Excluir explícitamente términos descartados (unigramas o componentes)
-                if term in _STOPWORDS_DINAMICAS or any(w in _STOPWORDS_DINAMICAS for w in term.split()):
+                if _es_termino_descartado(term, todas_stopwords_set):
                     continue
                 emergentes.append({
                     "termino": term,
@@ -616,32 +696,44 @@ def _extraer_emergentes_tfidf(textos_residuales: List[str], top_n: int = 15) -> 
                     break
 
             return emergentes
+        except ValueError:
+            return []
         except Exception:
             pass
 
     # Fallback puro Python para TF-IDF si TfidfVectorizer no está disponible
     import math
-    stopwords_set = set(_STOPWORDS_ENCUESTA)
     doc_words = []
     df_counter = Counter()
     for t in textos_validos:
-        words = [w for w in re.findall(r"\b\w+\b", t.lower()) if w not in stopwords_set and len(w) > 2]
-        ngrams = words + [f"{words[i]} {words[i+1]}" for i in range(len(words)-1)]
-        doc_words.append(ngrams)
-        df_counter.update(set(ngrams))
+        words = [w for w in re.findall(r"\b\w+\b", t) if w not in todas_stopwords_set and len(w) > 2]
+        bigrams = [f"{words[i]} {words[i+1]}" for i in range(len(words) - 1)]
+        ngrams = [ng for ng in (words + bigrams) if not _es_termino_descartado(ng, todas_stopwords_set)]
+        if ngrams:
+            doc_words.append(ngrams)
+            df_counter.update(set(ngrams))
+
+    if not doc_words:
+        return []
 
     n_docs = len(textos_validos)
-    scores = {}
+    scores_max = {}
+    scores_sum = Counter()
     for ngrams in doc_words:
         tf = Counter(ngrams)
         total_terms = len(ngrams) or 1
         for term, count in tf.items():
             idf = math.log((1 + n_docs) / (1 + df_counter[term])) + 1
             score = (count / total_terms) * idf
-            if term not in scores or score > scores[term]:
-                scores[term] = score
+            scores_sum[term] += score
+            if term not in scores_max or score > scores_max[term]:
+                scores_max[term] = score
 
-    sorted_terms = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_n]
+    sorted_terms = sorted(
+        scores_max.items(),
+        key=lambda x: (1 if df_counter[x[0]] >= 2 else 0, scores_sum[x[0]], df_counter[x[0]], x[1]),
+        reverse=True,
+    )[:top_n]
     return [
         {
             "termino": term,
@@ -650,6 +742,52 @@ def _extraer_emergentes_tfidf(textos_residuales: List[str], top_n: int = 15) -> 
         }
         for term, score in sorted_terms
     ]
+
+
+def _indices_palabras_ocupadas(texto: str, matches: List[dict]) -> Set[int]:
+    """Devuelve los índices de tokens separados por espacio cubiertos por algún match."""
+    if not texto or not matches:
+        return set()
+    spans = [m["span"] for m in matches]
+    ocupadas = set()
+    for idx, m_word in enumerate(re.finditer(r"\S+", texto)):
+        ws, we = m_word.start(), m_word.end()
+        if any(ws < e and we > s for s, e in spans):
+            ocupadas.add(idx)
+    return ocupadas
+
+
+def _construir_residual_combinado(
+    texto_lema: str,
+    matches_lema: List[dict],
+    residual_lema: str,
+    texto_crudo: str,
+    matches_crudo: List[dict],
+    residual_crudo: str,
+) -> str:
+    """
+    Construye el texto residual excluyendo los tokens consumidos por CUALQUIERA de las dos pasadas
+    (lematizada y cruda normalizada), evitando que habilidades ya reconocidas se filtren al TF-IDF.
+    """
+    if not texto_lema:
+        return residual_crudo
+    if not matches_crudo:
+        return residual_lema
+
+    palabras_lema = texto_lema.split()
+    palabras_crudo = texto_crudo.split()
+    if len(palabras_lema) == len(palabras_crudo):
+        ocupadas = _indices_palabras_ocupadas(texto_lema, matches_lema) | _indices_palabras_ocupadas(texto_crudo, matches_crudo)
+        return " ".join(p for i, p in enumerate(palabras_lema) if i not in ocupadas)
+
+    tokens_consumidos_crudo: Set[str] = set()
+    for m in matches_crudo:
+        s, e = m["span"]
+        tramo = texto_crudo[s:e]
+        tokens_consumidos_crudo.update(tramo.split())
+        tokens_consumidos_crudo.update(preprocesar_texto(tramo).split())
+
+    return " ".join(p for p in residual_lema.split() if p not in tokens_consumidos_crudo)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -692,29 +830,25 @@ def analizar_habilidades_demandadas(
             continue
 
         # 2. Extraer habilidades de AMBAS versiones del texto
-        habs_lema, _, residual_lema = _extraer_habilidades_y_residual(texto_lema) if texto_lema else (set(), [], "")
-        habs_crudo, _, residual_crudo = _extraer_habilidades_y_residual(texto_crudo_norm) if texto_crudo_norm else (set(), [], "")
+        habs_lema, matches_lema, residual_lema = _extraer_habilidades_y_residual(texto_lema) if texto_lema else (set(), [], "")
+        habs_crudo, matches_crudo, residual_crudo = _extraer_habilidades_y_residual(texto_crudo_norm) if texto_crudo_norm else (set(), [], "")
 
         # 3. Unificar habilidades de ambas pasadas (sin doble conteo)
         habilidades = habs_lema | habs_crudo
 
-        # 4. Conteo global: 1 por habilidad por egresado
+        # 4. Conteo global: 1 por habilidad por respuesta
         conteo_global.update(habilidades)
 
         if habilidades:
             respuestas_con_habilidad += 1
 
         # 5. Texto residual para TF-IDF: excluir tokens ocupados por CUALQUIERA de las 2 pasadas
-        #    Si la pasada cruda detectó una habilidad que la lematizada no (ej. "estadistica" detectada
-        #    en cruda pero "estadisticar" no matcheó en lema), el token lematizado incorrecto debe
-        #    quedar fuera del TF-IDF. Usamos el residual crudo como base y filtramos sus tokens.
-        if habs_crudo - habs_lema:
-            # Hay habilidades que solo la pasada cruda detectó → usar residual crudo
-            # (más limpio que el lematizado para estos casos)
-            textos_residuales.append(residual_crudo)
-        else:
-            # Ambas pasadas coinciden → usar lematizado (más normalizado para TF-IDF)
-            textos_residuales.append(residual_lema if texto_lema else residual_crudo)
+        textos_residuales.append(
+            _construir_residual_combinado(
+                texto_lema, matches_lema, residual_lema,
+                texto_crudo_norm, matches_crudo, residual_crudo,
+            )
+        )
 
     # 4. TF-IDF sobre textos residuales para descubrir emergentes
     emergentes = _extraer_emergentes_tfidf(textos_residuales, top_n=top_emergentes)
@@ -977,23 +1111,41 @@ def comparar_habilidades_temporales(
         tot_m1 = totales_con_habilidad[1] if totales_con_habilidad[1] > 0 else 1
         tot_m5 = totales_con_habilidad[5] if totales_con_habilidad[5] > 0 else 1
 
-        pct_m0 = round((m0_count / tot_m0) * 100.0, 1) if totales_con_habilidad[0] > 0 else 0.0
-        pct_m1 = round((m1_count / tot_m1) * 100.0, 1) if totales_con_habilidad[1] > 0 else 0.0
-        pct_m5 = round((m5_count / tot_m5) * 100.0, 1) if totales_con_habilidad[5] > 0 else 0.0
+        tiene_m0 = totales_con_habilidad[0] > 0
+        tiene_m1 = totales_con_habilidad[1] > 0
+        tiene_m5 = totales_con_habilidad[5] > 0
 
-        delta_m1_m0 = round(pct_m1 - pct_m0, 1)
+        pct_m0 = round((m0_count / tot_m0) * 100.0, 1) if tiene_m0 else 0.0
+        pct_m1 = round((m1_count / tot_m1) * 100.0, 1) if tiene_m1 else 0.0
+        pct_m5 = round((m5_count / tot_m5) * 100.0, 1) if tiene_m5 else 0.0
 
-        # Determinar tendencia
-        if m0_count == 0 and m1_count > 0:
+        delta_m1_m0 = round(pct_m1 - pct_m0, 1) if (tiene_m0 and tiene_m1) else 0.0
+
+        # Determinar tendencia longitudinal considerando los momentos con muestra efectiva
+        if tiene_m0 and tiene_m1 and m0_count == 0 and m1_count > 0:
             tendencia = "emergente_en_m1"
-        elif m0_count == 0 and m1_count == 0 and m5_count > 0:
+        elif (tiene_m0 or tiene_m1) and tiene_m5 and m0_count == 0 and m1_count == 0 and m5_count > 0:
             tendencia = "emergente_en_m5"
-        elif delta_m1_m0 >= 4.0:
-            tendencia = "crece"
-        elif delta_m1_m0 <= -4.0:
-            tendencia = "decrece"
         else:
-            tendencia = "estable"
+            delta_eval = 0.0
+            if tiene_m0 and tiene_m1:
+                if abs(delta_m1_m0) >= 4.0 or not tiene_m5:
+                    delta_eval = delta_m1_m0
+                else:
+                    d_m5_m0 = round(pct_m5 - pct_m0, 1)
+                    d_m5_m1 = round(pct_m5 - pct_m1, 1)
+                    delta_eval = d_m5_m0 if abs(d_m5_m0) >= abs(d_m5_m1) else d_m5_m1
+            elif tiene_m0 and tiene_m5:
+                delta_eval = round(pct_m5 - pct_m0, 1)
+            elif tiene_m1 and tiene_m5:
+                delta_eval = round(pct_m5 - pct_m1, 1)
+
+            if delta_eval >= 4.0:
+                tendencia = "crece"
+            elif delta_eval <= -4.0:
+                tendencia = "decrece"
+            else:
+                tendencia = "estable"
 
         filas.append({
             "habilidad": h,
