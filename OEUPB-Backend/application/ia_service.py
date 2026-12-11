@@ -228,8 +228,9 @@ def _preprocesar_dual(texto: str) -> Tuple[str, str]:
             val_crudo = _quitar_tildes(token.text.lower())
             val_crudo = re.sub(r"[^a-zA-Z0-9]", "", val_crudo)
 
-            # Forma lematizada: PROPN preserva original; otros usan lemma_.lower()
-            if token.pos_ == "PROPN":
+            # Forma lematizada: PROPN o términos fuera del vocabulario español (ej. "kubernetes", "serverless")
+            # preservan su forma cruda para no recortar sufijos (-s/-es) en herramientas técnicas modernas.
+            if token.pos_ == "PROPN" or getattr(token, "is_oov", False):
                 val_lema = val_crudo
             else:
                 val_lema = _quitar_tildes(token.lemma_.lower())
@@ -441,12 +442,13 @@ def _compilar_taxonomia() -> Tuple[Dict[str, List[str]], Dict[str, str], list]:
         vars_limpias = set()
         for variante in config["variantes"]:
             variante_norm = re.sub(r"[_\-/]+", " ", _normalizar_tokens_tecnicos(variante))
-            # Forma lematizada (pipeline completo con spaCy)
-            v_prep = preprocesar_texto(variante_norm)
+            # Forma lematizada y forma cruda sin stopwords (alineadas con _preprocesar_dual)
+            v_prep, v_cruda_sin_stop = _preprocesar_dual(variante_norm)
             if v_prep:
                 vars_limpias.add(v_prep)
-            # Forma cruda normalizada (sin lematizar, solo minúsculas + quitar tildes)
-            # Esto cubre los casos en que spaCy asigna POS distinto en aislamiento vs. contexto
+            if v_cruda_sin_stop:
+                vars_limpias.add(v_cruda_sin_stop)
+            # Forma cruda con conectores (por si el texto llega sin filtrado de stopwords)
             v_cruda = _quitar_tildes(variante_norm.lower().strip())
             v_cruda = re.sub(r"[^a-zA-Z0-9\s]", "", v_cruda)
             v_cruda = " ".join(p for p in v_cruda.split() if len(p) > 1)
@@ -981,11 +983,12 @@ def generar_reglas_asociacion(
             )
 
             if not frequent_itemsets.empty:
-                rules = association_rules(
-                    frequent_itemsets,
-                    metric="confidence",
-                    min_threshold=min_confianza,
-                )
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    rules = association_rules(
+                        frequent_itemsets,
+                        metric="confidence",
+                        min_threshold=min_confianza,
+                    )
                 if not rules.empty:
                     for _, row in rules.iterrows():
                         ocurrencias = int(round(row["support"] * total_validas))

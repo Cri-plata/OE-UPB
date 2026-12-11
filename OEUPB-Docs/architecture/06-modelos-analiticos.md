@@ -112,7 +112,7 @@ Las alertas describen lo observado; no son predicciones ni decisiones automátic
 
 Antes de tokenizar, `_normalizar_tokens_tecnicos` preserva tecnologías con símbolos (`C#`, `C++`, `F#`, `.NET`, `Node.js`, `React.js`, `Vue.js`, `Next.js`, `RStudio`, `UI/UX`) y siglas de un carácter (`R`, `C`) cuando aparecen en contexto técnico, además de separar barras `/`. Con el modelo de spaCy `es_core_news_md` (sin `parser` ni `ner`), cada texto produce dos formas:
 
-- **Lematizada:** el lema en minúsculas y sin tildes. Los nombres propios conservan su forma original.
+- **Lematizada:** el lema en minúsculas y sin tildes. Los nombres propios y los términos técnicos fuera del vocabulario en español (`token.is_oov`) conservan su forma original para evitar truncamientos morfológicos.
 - **Cruda normalizada:** la palabra en minúsculas y sin tildes.
 
 En ambas se quitan stopwords, puntuación, números y palabras aisladas de un carácter, y el resultado se memoriza (`lru_cache` de 16.384 entradas). Si el modelo no está instalado, se usa una tokenización simple sin lematización; por eso la imagen lo instala desde `requirements.txt`.

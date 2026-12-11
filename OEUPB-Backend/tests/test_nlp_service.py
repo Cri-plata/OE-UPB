@@ -45,7 +45,23 @@ class NlpServiceTest(unittest.TestCase):
         terminos_emergentes = " ".join(c["termino"] for c in res["candidatas_emergentes"])
         for ruido in ("persona", "correo", "numerico", "dato numerico"):
             self.assertNotIn(ruido, terminos_emergentes)
-        self.assertTrue(any("kubernet" in c["termino"] for c in res["candidatas_emergentes"]))
+        self.assertTrue(any("kubernetes" in c["termino"] for c in res["candidatas_emergentes"]))
+
+    def test_variantes_con_preposiciones_y_terminos_oov_no_se_mutilan_ni_fugan(self):
+        res = analizar_habilidades_demandadas([
+            "estadistica, analisis de datos, power bi y kubernetes",
+            "presupuestos toma de decisiones y kubernetes",
+        ], top_emergentes=10)
+        reconocidas = {h["habilidad"] for h in res["habilidades_reconocidas"]}
+        self.assertIn("Análisis de datos", reconocidas)
+        self.assertIn("Toma de decisiones", reconocidas)
+
+        emergentes = [c["termino"] for c in res["candidatas_emergentes"]]
+        self.assertIn("kubernetes", emergentes)
+        self.assertNotIn("kubernet", emergentes)
+        emergentes_str = " ".join(emergentes)
+        self.assertNotIn("analisi", emergentes_str)
+        self.assertNotIn("tomar decision", emergentes_str)
 
     def test_preprocesamiento_preserva_simbolos_tecnicos_y_lenguajes_cortos(self):
         self.assertIn("Programación y desarrollo", extraer_habilidades_por_respuesta("Mantenimiento de servicios en C# y .NET"))
