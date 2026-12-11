@@ -8,13 +8,15 @@ de análisis de habilidades sin almacenar texto crudo más allá del procesamien
 
 from fastapi import APIRouter, Depends, Query, HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 from pydantic import BaseModel
-from typing import List, Optional, Set, Dict, Any
+from typing import List, Optional, Set, Dict, Any, Tuple
 
 from infrastructure.database import get_db
 from domain.models import Medicion, Egresado, Sede, HabilidadCurada
 from application.auth_service import require_roles
+from application.medicion_policy import seleccionar_intentos
 from application.nlp_service import anonimizar
 from presentation.errores import RESPUESTAS_PROTEGIDAS, errores
 from application.ia_service import (
@@ -30,11 +32,12 @@ from application.ia_service import (
 )
 from application.programas import canonizar_programa
 from application.prediccion_service import (
+    construir_tag_cache_sede,
     predecir_empleabilidad_servicio,
     generar_excel_prediccion,
     benchmark_sedes_servicio,
 )
-from application.model_cache import habilidades_cache
+from application.model_cache import habilidades_cache, prediccion_model_cache
 
 router = APIRouter(prefix="/api/ia", tags=["Inteligencia Artificial"], responses=RESPUESTAS_PROTEGIDAS)
 
@@ -255,6 +258,116 @@ def _variantes_programa_filtro(db: Session, programa: Optional[str]) -> Optional
     return coincidentes if coincidentes else [programa]
 
 
+def _canastas_por_egresado(mediciones: List[Medicion]) -> List[Set[str]]:
+    """
+    Construye una canasta unificada de habilidades por cada egresado identificado.
+    Las mediciones anónimas no se agrupan entre sí ni forman canastas (06-modelos-analiticos, §8).
+    """
+    por_egresado: Dict[str, Set[str]] = {}
+    for m in mediciones:
+        if not m.egresado_documento:
+            continue
+        canasta = por_egresado.setdefault(m.egresado_documento, set())
+        for t in _extraer_textos_libres(m.respuestas, _datos_personales(m)):
+            canasta.update(extraer_habilidades_por_respuesta(t))
+    return list(por_egresado.values())
+
+
+def _aplicar_filtros_medicion(
+    query,
+    sede_id: Optional[int],
+    momento: Optional[int] = None,
+    anio: Optional[int] = None,
+    vars_prog: Optional[List[str]] = None,
+):
+    if sede_id:
+        query = query.filter(Medicion.sede_id == sede_id)
+    if momento is not None:
+        query = query.filter(Medicion.momento == momento)
+    if anio is not None:
+        query = query.filter(Medicion.anio == anio)
+    if vars_prog is not None:
+        query = query.join(Medicion.egresado).filter(Egresado.programa.in_(vars_prog))
+    return query
+
+
+def _huella_mediciones_sql(
+    db: Session,
+    sede_id: Optional[int],
+    momento: Optional[int] = None,
+    anio: Optional[int] = None,
+    vars_prog: Optional[List[str]] = None,
+) -> Tuple[int, int]:
+    """Consulta únicamente COUNT(id) y MAX(id) en SQL sin descargar los JSON de mediciones."""
+    q = _aplicar_filtros_medicion(
+        db.query(func.count(Medicion.id), func.max(Medicion.id)),
+        sede_id=sede_id,
+        momento=momento,
+        anio=anio,
+        vars_prog=vars_prog,
+    )
+    total_raw, max_id = q.one()
+    return int(total_raw or 0), int(max_id or 0)
+
+
+def _cargar_mediciones_vigentes(
+    db: Session,
+    sede_id: Optional[int],
+    momento: Optional[int] = None,
+    anio: Optional[int] = None,
+    vars_prog: Optional[List[str]] = None,
+    incluir_egresado: bool = True,
+) -> List[Medicion]:
+    """Descarga y depura por último intento las mediciones completas solo ante fallo de caché."""
+    base_q = db.query(Medicion)
+    if incluir_egresado:
+        base_q = base_q.options(joinedload(Medicion.egresado))
+    q = _aplicar_filtros_medicion(base_q, sede_id=sede_id, momento=momento, anio=anio, vars_prog=vars_prog)
+    return seleccionar_intentos(q.all())
+
+
+def _obtener_prediccion_sede(
+    db: Session,
+    sede_id: Optional[int],
+    momento_origen: int,
+    momento_destino: int,
+    programa: Optional[str] = None,
+    anio: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Verifica primero la caché mediante huella SQL ligera antes de cargar JSONs de mediciones."""
+    firma = sincronizar_curadurias_bd(db)
+    raw_count, max_id = _huella_mediciones_sql(db, sede_id=sede_id)
+    tag_sede = construir_tag_cache_sede(sede_id, firma)
+
+    cached = prediccion_model_cache.get(
+        mediciones_count=raw_count,
+        max_medicion_id=max_id,
+        momento_origen=momento_origen,
+        momento_destino=momento_destino,
+        filtro_programa=programa,
+        filtro_anio=anio,
+        extra_tag=tag_sede,
+    )
+    if cached is not None:
+        return cached
+
+    mediciones = _cargar_mediciones_vigentes(db, sede_id=sede_id, incluir_egresado=False) if raw_count > 0 else []
+    docs_sede = {m.egresado_documento for m in mediciones if m.egresado_documento}
+    egresados = db.query(Egresado).filter(Egresado.numero_documento.in_(docs_sede)).all() if docs_sede else []
+
+    return predecir_empleabilidad_servicio(
+        mediciones=mediciones,
+        egresados=egresados,
+        momento_origen=momento_origen,
+        momento_destino=momento_destino,
+        filtro_programa=programa,
+        filtro_anio=anio,
+        sede_id=sede_id,
+        huella_sql=(raw_count, max_id),
+        firma_curadurias=firma,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Endpoints de IA
 # ─────────────────────────────────────────────────────────────────────────────
@@ -279,26 +392,17 @@ def get_habilidades_demandadas(
 
     # IA-15: alinear la taxonomía con las curadurías de la BD (puede haberlas cambiado otro worker)
     firma = sincronizar_curadurias_bd(db)
+    sede_id = current_user.get("sede_id")
+    vars_prog = _variantes_programa_filtro(db, programa) if programa else None
 
-    # 1. Consultar mediciones con filtros opcionales
-    query = db.query(Medicion).options(joinedload(Medicion.egresado))
-    if current_user.get("sede_id"):
-        query = query.filter(Medicion.sede_id == current_user["sede_id"])
-    if momento is not None:
-        query = query.filter(Medicion.momento == momento)
-    if anio is not None:
-        query = query.filter(Medicion.anio == anio)
-    if programa:
-        vars_prog = _variantes_programa_filtro(db, programa)
-        query = query.join(Medicion.egresado).filter(Egresado.programa.in_(vars_prog))
-
-    mediciones = query.all()
-
-    # Cache en memoria (TTL 5m) para respuestas inmediatas
-    cache_key = f"habs_{firma}_{current_user.get('sede_id')}_{momento}_{anio}_{programa}_{top_emergentes}_{len(mediciones)}"
+    # 1. Huella SQL ligera para responder desde caché sin descargar los JSON de respuestas
+    raw_count, max_medicion_id = _huella_mediciones_sql(db, sede_id, momento, anio, vars_prog)
+    cache_key = f"habs_{firma}_{sede_id}_{momento}_{anio}_{programa}_{top_emergentes}_{raw_count}_{max_medicion_id}"
     cached = habilidades_cache.get_by_key(cache_key)
     if cached is not None:
         return cached
+
+    mediciones = _cargar_mediciones_vigentes(db, sede_id, momento, anio, vars_prog) if raw_count > 0 else []
 
     # 2. Extraer textos libres de las preguntas abiertas de cada medición
     todos_los_textos: List[str] = []
@@ -355,35 +459,21 @@ def get_reglas_asociacion(
     if hasattr(min_ocurrencias, "default"): min_ocurrencias = min_ocurrencias.default or 2
     if hasattr(top_reglas, "default"): top_reglas = top_reglas.default or 20
 
-    # 1. Consultar mediciones con filtros opcionales
+    # 1. Huella SQL ligera antes de descargar JSONs
     firma = sincronizar_curadurias_bd(db)
-    query = db.query(Medicion).options(joinedload(Medicion.egresado))
-    if current_user.get("sede_id"):
-        query = query.filter(Medicion.sede_id == current_user["sede_id"])
-    if momento is not None:
-        query = query.filter(Medicion.momento == momento)
-    if anio is not None:
-        query = query.filter(Medicion.anio == anio)
-    if programa:
-        vars_prog = _variantes_programa_filtro(db, programa)
-        query = query.join(Medicion.egresado).filter(Egresado.programa.in_(vars_prog))
+    sede_id = current_user.get("sede_id")
+    vars_prog = _variantes_programa_filtro(db, programa) if programa else None
+    raw_count, max_medicion_id = _huella_mediciones_sql(db, sede_id, momento, anio, vars_prog)
 
-    mediciones = query.all()
-
-    # Cache en memoria (TTL 5m) para respuestas inmediatas
-    cache_key = f"reglas_{firma}_{current_user.get('sede_id')}_{momento}_{anio}_{programa}_{min_soporte}_{min_confianza}_{min_ocurrencias}_{top_reglas}_{len(mediciones)}"
+    cache_key = f"reglas_{firma}_{sede_id}_{momento}_{anio}_{programa}_{min_soporte}_{min_confianza}_{min_ocurrencias}_{top_reglas}_{raw_count}_{max_medicion_id}"
     cached = habilidades_cache.get_by_key(cache_key)
     if cached is not None:
         return cached
 
-    # 2. Construir transacciones por egresado / medición (Canasta unificada de MBA)
-    transacciones: List[Set[str]] = []
-    for m in mediciones:
-        textos_m = _extraer_textos_libres(m.respuestas, _datos_personales(m))
-        habs_egresado: Set[str] = set()
-        for t in textos_m:
-            habs_egresado.update(extraer_habilidades_por_respuesta(t))
-        transacciones.append(habs_egresado)
+    mediciones = _cargar_mediciones_vigentes(db, sede_id, momento, anio, vars_prog) if raw_count > 0 else []
+
+    # 2. Construir canastas por egresado identificado (excluyendo mediciones anónimas)
+    transacciones = _canastas_por_egresado(mediciones)
 
     if not transacciones:
         return ReglasAsociacionResponse(
@@ -426,22 +516,17 @@ def get_habilidades_comparativa(
     if hasattr(top_n, "default"): top_n = top_n.default or 25
 
     firma = sincronizar_curadurias_bd(db)
-    query = db.query(Medicion).options(joinedload(Medicion.egresado))
-    if current_user.get("sede_id"):
-        query = query.filter(Medicion.sede_id == current_user["sede_id"])
-    if anio is not None:
-        query = query.filter(Medicion.anio == anio)
-    if programa:
-        vars_prog = _variantes_programa_filtro(db, programa)
-        query = query.join(Medicion.egresado).filter(Egresado.programa.in_(vars_prog))
-
-    mediciones = query.all()
+    sede_id = current_user.get("sede_id")
+    vars_prog = _variantes_programa_filtro(db, programa) if programa else None
+    raw_count, max_medicion_id = _huella_mediciones_sql(db, sede_id, None, anio, vars_prog)
 
     # Cache en memoria (TTL 5m) para comparativas temporales
-    cache_key = f"comp_{firma}_{current_user.get('sede_id')}_{anio}_{programa}_{top_n}_{len(mediciones)}"
+    cache_key = f"comp_{firma}_{sede_id}_{anio}_{programa}_{top_n}_{raw_count}_{max_medicion_id}"
     cached = habilidades_cache.get_by_key(cache_key)
     if cached is not None:
         return cached
+
+    mediciones = _cargar_mediciones_vigentes(db, sede_id, None, anio, vars_prog) if raw_count > 0 else []
 
     textos_por_momento: Dict[int, List[str]] = {0: [], 1: [], 5: []}
     for m in mediciones:
@@ -488,29 +573,27 @@ def exportar_habilidades_excel(
         vars_prog = _variantes_programa_filtro(db, programa)
         query = query.join(Medicion.egresado).filter(Egresado.programa.in_(vars_prog))
 
-    mediciones = query.all()
+    mediciones = seleccionar_intentos(query.all())
 
-    # Extraer textos para NLP y transacciones para reglas
+    # Extraer textos para NLP y canastas por egresado identificado para reglas
     todos_los_textos: List[str] = []
     textos_por_momento: Dict[int, List[str]] = {0: [], 1: [], 5: []}
-    por_egresado: Dict[str, Set[str]] = {}
 
     for m in mediciones:
         textos = _extraer_textos_libres(m.respuestas, _datos_personales(m))
         todos_los_textos.extend(textos)
         if m.momento in textos_por_momento:
             textos_por_momento[m.momento].extend(textos)
-        for t in textos:
-            habs = extraer_habilidades_por_respuesta(t)
-            # Las canastas son por egresado: las mediciones anónimas no se agrupan entre sí.
-            if habs and m.egresado_documento:
-                if m.egresado_documento not in por_egresado:
-                    por_egresado[m.egresado_documento] = set()
-                por_egresado[m.egresado_documento].update(habs)
 
     habilidades_data = analizar_habilidades_demandadas(todos_los_textos, top_emergentes=25)
-    transacciones = [sorted(h) for h in por_egresado.values() if len(h) >= 2]
-    reglas_data = generar_reglas_asociacion(transacciones=transacciones, min_ocurrencias=2, min_confianza=0.4, top_reglas=50)
+    transacciones = _canastas_por_egresado(mediciones)
+    reglas_data = generar_reglas_asociacion(
+        transacciones=transacciones,
+        min_soporte=0.01,
+        min_ocurrencias=2,
+        min_confianza=0.4,
+        top_reglas=50,
+    )
 
     comparativa_data = None
     if momento is None and any(len(txts) > 0 for txts in textos_por_momento.values()):
@@ -541,26 +624,14 @@ def get_prediccion_empleabilidad(
     situación laboral, el riesgo de desempleo y el rango salarial. Es un análisis retrospectivo, no
     un pronóstico sobre graduandos sin seguimiento; la ruta conserva su nombre histórico.
     """
-    sincronizar_curadurias_bd(db)
-    query = db.query(Medicion)
-    if current_user.get("sede_id"):
-        query = query.filter(Medicion.sede_id == current_user["sede_id"])
-
-    mediciones = query.all()
-    docs_sede = {m.egresado_documento for m in mediciones if m.egresado_documento}
-    egresados = db.query(Egresado).filter(Egresado.numero_documento.in_(docs_sede)).all() if docs_sede else []
-
-    resultado = predecir_empleabilidad_servicio(
-        mediciones=mediciones,
-        egresados=egresados,
+    return _obtener_prediccion_sede(
+        db=db,
+        sede_id=current_user.get("sede_id"),
         momento_origen=momento_origen,
         momento_destino=momento_destino,
-        filtro_programa=programa,
-        filtro_anio=anio,
-        sede_id=current_user.get("sede_id"),
+        programa=programa,
+        anio=anio,
     )
-
-    return resultado
 
 
 @router.get("/prediccion-export", responses=EXCEL_RESPONSES)
@@ -575,23 +646,13 @@ def exportar_prediccion_excel(
     """
     Informe ejecutivo del modelo de análisis de empleabilidad en Excel (.xlsx) (IA-14).
     """
-    sincronizar_curadurias_bd(db)
-    query = db.query(Medicion)
-    if current_user.get("sede_id"):
-        query = query.filter(Medicion.sede_id == current_user["sede_id"])
-
-    mediciones = query.all()
-    docs_sede = {m.egresado_documento for m in mediciones if m.egresado_documento}
-    egresados = db.query(Egresado).filter(Egresado.numero_documento.in_(docs_sede)).all() if docs_sede else []
-
-    resultado = predecir_empleabilidad_servicio(
-        mediciones=mediciones,
-        egresados=egresados,
+    resultado = _obtener_prediccion_sede(
+        db=db,
+        sede_id=current_user.get("sede_id"),
         momento_origen=momento_origen,
         momento_destino=momento_destino,
-        filtro_programa=programa,
-        filtro_anio=anio,
-        sede_id=current_user.get("sede_id"),
+        programa=programa,
+        anio=anio,
     )
 
     excel_stream = generar_excel_prediccion(resultado)
@@ -616,28 +677,38 @@ def get_benchmark_sedes(
     """
     sede_id = current_user["sede_id"]
     sedes_info = [{"id": s.id, "nombre": s.nombre} for s in db.query(Sede).filter(Sede.id == sede_id).all()]
-    sincronizar_curadurias_bd(db)
-    query = db.query(Medicion).filter(Medicion.sede_id == sede_id)
+    firma = sincronizar_curadurias_bd(db)
+    raw_count, max_id = _huella_mediciones_sql(db, sede_id=sede_id)
+    tag_sede = construir_tag_cache_sede(sede_id, firma)
 
-    all_mediciones = query.all()
-    docs_sede = {m.egresado_documento for m in all_mediciones if m.egresado_documento}
-    egresados = db.query(Egresado).filter(Egresado.numero_documento.in_(docs_sede)).all() if docs_sede else []
+    cached = prediccion_model_cache.get(
+        mediciones_count=raw_count,
+        max_medicion_id=max_id,
+        momento_origen=momento_origen,
+        momento_destino=momento_destino,
+        filtro_programa=None,
+        filtro_anio=None,
+        extra_tag=tag_sede,
+    )
+    if cached is not None:
+        all_mediciones: List[Medicion] = []
+        egresados: List[Egresado] = []
+    else:
+        all_mediciones = _cargar_mediciones_vigentes(db, sede_id=sede_id, incluir_egresado=False) if raw_count > 0 else []
+        docs_sede = {m.egresado_documento for m in all_mediciones if m.egresado_documento}
+        egresados = db.query(Egresado).filter(Egresado.numero_documento.in_(docs_sede)).all() if docs_sede else []
 
-    mediciones_por_sede: Dict[int, List[Medicion]] = {}
-    for m in all_mediciones:
-        if m.sede_id not in mediciones_por_sede:
-            mediciones_por_sede[m.sede_id] = []
-        mediciones_por_sede[m.sede_id].append(m)
+    mediciones_por_sede: Dict[int, List[Medicion]] = {sede_id: all_mediciones}
 
-    benchmark = benchmark_sedes_servicio(
+    return benchmark_sedes_servicio(
         mediciones_por_sede=mediciones_por_sede,
         sedes_info=sedes_info,
         egresados=egresados,
         momento_origen=momento_origen,
         momento_destino=momento_destino,
+        huella_por_sede={sede_id: (raw_count, max_id)},
+        firma_curadurias=firma,
     )
-
-    return benchmark
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -732,6 +803,7 @@ def post_curar_habilidad(
     # Reconstruir la taxonomía de este worker; los demás la alinean por la firma
     sincronizar_curadurias_bd(db)
     habilidades_cache.clear()
+    prediccion_model_cache.clear()
 
     return CurarHabilidadResponse(
         mensaje=f"Habilidad '{curada_obj.termino_original}' registrada como '{curada_obj.estado}' exitosamente.",
@@ -775,5 +847,6 @@ def delete_curar_habilidad(
     # Reconstruir la taxonomía sin la curaduría revertida
     sincronizar_curadurias_bd(db)
     habilidades_cache.clear()
+    prediccion_model_cache.clear()
 
     return {"mensaje": f"Curaduría de '{curada.termino_original}' eliminada exitosamente."}
