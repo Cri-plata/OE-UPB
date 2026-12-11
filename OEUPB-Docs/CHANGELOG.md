@@ -2,6 +2,10 @@
 
 Este documento registra únicamente cambios de la documentación canónica. Los cambios funcionales del monorepo se registran en `../CHANGELOG.md`.
 
+## [2026-12-10] - Sincronización de modelos de análisis e IA (rama dev-gio)
+
+* **Modelos de análisis (`architecture/06-modelos-analiticos.md`):** actualizado con la anonimización por límites de palabra, normalización de símbolos técnicos (166 variantes base), TF-IDF sobre matriz dispersa con máscara combinada y priorización por recurrencia, comparativa temporal con soporte de M5, caché con huella SQL ligera (`COUNT`/`MAX`) e invalidación cruzada de curadurías, y modelo de análisis de empleabilidad con codificación One-Hot de estado inicial, evaluación *out-of-fold*, recalibración bayesiana del prior frente a `sample_weight`, filtrado post-entrenamiento por programa y ponderación del benchmark de sede.
+
 ## [2026-10-06] - Diccionario de ubicación DIVIPOLA
 
 * **Modelos de análisis:** sección 2.1 sobre el diccionario DIVIPOLA (estructura de las preguntas de lugar, normalización de códigos, cobertura, uso y límites).

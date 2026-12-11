@@ -1,7 +1,7 @@
 # Modelos de análisis de OE UPB
 
-**Estado:** descripción del código actual (rama `dev-cristian`, commit `46921d7` y posteriores)
-**Verificado contra el código:** 2026-10-06
+**Estado:** descripción del código actual (rama `dev-gio`)
+**Verificado contra el código:** 2026-12-10
 **Decisiones de origen:** ADR-015 (publicación y k = 5), ADR-016 (taxonomía laboral), ADR-019 (modelo de empleabilidad), ADR-020 (alcance de la IA), ADR-021 (denominación como modelo de análisis)
 
 Este documento explica qué calcula cada modelo de análisis, con qué datos, con qué parámetros y qué límites tiene su interpretación. Los valores citados son los del código; si cambian, este documento debe actualizarse en el mismo cambio.
@@ -94,10 +94,10 @@ Además, el Explorador y la publicación rechazan variables personales o adminis
 
 `/api/analitica/resumen` es un modelo **descriptivo por palabras clave**, independiente del pipeline de spaCy del modelo 5.
 
-- **Textos:** columnas cuyo nombre contiene `coment`, `observ`, `competenc`, `habilidad`, `suger`, `porque`, `por que` o `abierta`. Antes de clasificarlos se anonimizan: se reemplazan correos y números largos, y el documento, el nombre y el apellido del egresado.
-- **Competencias:** 7 categorías (Comunicación, Liderazgo, Trabajo en equipo, Tecnología y datos, Idiomas, Gestión de proyectos, Adaptabilidad). Cada texto suma 1 a cada categoría cuyas palabras clave contiene.
+- **Textos:** columnas cuyo nombre contiene `coment`, `observ`, `competenc`, `habilidad`, `suger`, `porque`, `por que` o `abierta`. Antes de clasificarlos se anonimizan con límites de palabra e insensibilidad a tildes (`_patron_pii_palabra`): se reemplazan correos y números largos, y el documento, el nombre y el apellido del egresado sin truncar palabras técnicas que contengan el nombre como subcadena.
+- **Competencias:** 7 categorías (Comunicación, Liderazgo, Trabajo en equipo, Tecnología y datos, Idiomas, Gestión de proyectos, Adaptabilidad). Cada texto suma 1 a cada categoría cuyos patrones con límite de palabra (`\b`) coinciden (`PATRONES_COMPETENCIAS`), evitando falsos positivos por subcadenas (como "congestión", "candidatos" o "equipos médicos").
 - **Alertas de empleabilidad (ANA-02):** solo M1 y M5, con al menos 5 mediciones clasificadas por programa y momento. Empleabilidad menor al 70 % da severidad media y menor al 50 %, alta.
-- **Alertas de texto:** al menos 5 textos del programa y al menos 3 con expresiones negativas ("desemple", "sin empleo", "no encuentro", "dificil conseguir", "pocas oportunidades", "salario bajo", "inestabilidad").
+- **Alertas de texto:** al menos 5 textos del programa y al menos 3 con expresiones negativas ("desemple", "sin empleo", "no encuentro", "dificil conseguir", "pocas oportunidades", "salario bajo", "inestabilidad") que no estén precedidas por una negación directa en la misma cláusula (`_tiene_alerta_negativa`).
 
 Las alertas describen lo observado; no son predicciones ni decisiones automáticas. Como las competencias de este modelo y las del modelo 5 usan taxonomías distintas, sus conteos no coinciden.
 
@@ -106,32 +106,30 @@ Las alertas describen lo observado; no son predicciones ni decisiones automátic
 ### 7.1 Extracción y anonimización
 
 - **Textos:** se toman las preguntas abiertas reconocidas por patrones (tarea principal, aspectos a mejorar, qué le faltó, sugerencia, recomendación, observación, comentario, curso, seminario, "(otro)"). Se excluyen preguntas cerradas conocidas (canal de búsqueda, tipo de contrato, ingreso, sector, etc.) y textos de menos de 5 caracteres.
-- **Anonimización (RN-04):** cada texto se anonimiza antes de cualquier análisis (`ia_service.extraer_textos_libres_encuesta`, función única que usan el router y el modelo de empleabilidad; sus patrones son `PATRONES_PREGUNTAS_ABIERTAS` y `PATRONES_EXCLUSION_PREGUNTAS`): correos por `[CORREO]`, números de 8 o más caracteres por `[DATO_NUMERICO]`, y documento, nombre y apellido del egresado por `[PERSONA]`.
+- **Anonimización (RN-04):** cada texto se anonimiza antes de cualquier análisis (`ia_service.extraer_textos_libres_encuesta`, función única que usan el router y el modelo de empleabilidad; sus patrones son `PATRONES_PREGUNTAS_ABIERTAS` y `PATRONES_EXCLUSION_PREGUNTAS`): correos por `[CORREO]`, números de 8 o más caracteres por `[DATO_NUMERICO]`, y documento, nombre y apellido del egresado por `[PERSONA]` usando coincidencia de palabra completa insensible a tildes. Los marcadores `[PERSONA]`, `[CORREO]` y `[DATO_NUMERICO]` se retiran antes de tokenizar para que no contaminen el análisis léxico.
 
 ### 7.2 Preprocesamiento doble
 
-Con el modelo de spaCy `es_core_news_md` (sin `parser` ni `ner`), cada texto produce dos formas:
+Antes de tokenizar, `_normalizar_tokens_tecnicos` preserva tecnologías con símbolos (`C#`, `C++`, `F#`, `.NET`, `Node.js`, `React.js`, `Vue.js`, `Next.js`, `RStudio`, `UI/UX`) y siglas de un carácter (`R`, `C`) cuando aparecen en contexto técnico, además de separar barras `/`. Con el modelo de spaCy `es_core_news_md` (sin `parser` ni `ner`), cada texto produce dos formas:
 
 - **Lematizada:** el lema en minúsculas y sin tildes. Los nombres propios conservan su forma original.
 - **Cruda normalizada:** la palabra en minúsculas y sin tildes.
 
-En ambas se quitan stopwords, puntuación, números y palabras de un carácter, y el resultado se memoriza (`lru_cache` de 16.384 entradas). Si el modelo no está instalado, se usa una tokenización simple sin lematización; por eso la imagen lo instala desde `requirements.txt`.
+En ambas se quitan stopwords, puntuación, números y palabras aisladas de un carácter, y el resultado se memoriza (`lru_cache` de 16.384 entradas). Si el modelo no está instalado, se usa una tokenización simple sin lematización; por eso la imagen lo instala desde `requirements.txt`.
 
 ### 7.3 Taxonomía y coincidencia
 
-- **Taxonomía base:** 33 categorías (12 blandas y 21 duras) con 143 variantes, de propósito general y sin lógica por programa.
+- **Taxonomía base:** 33 categorías (12 blandas y 21 duras) con 166 variantes, de propósito general y sin lógica por programa.
 - **Patrones:** cada variante se preprocesa igual que los textos y se compila como expresión regular con límites de palabra.
 - **Coincidencia (longest match first):** las frases más largas se buscan primero y un tramo ya reconocido no puede reutilizarse.
 - **Conteo:** una habilidad cuenta una vez por respuesta, aunque se repita o aparezca con sinónimos. Se combinan las detecciones de las dos formas.
 
 ### 7.4 Términos emergentes (TF-IDF)
 
-- **Texto residual:** las partes del texto que no correspondieron a ninguna habilidad conocida.
-- **TF-IDF:** se aplica a ese residuo con unigramas y bigramas (`ngram_range=(1, 2)`) y `min_df=1`.
-- **Filtrado:** se quitan las stopwords de encuesta y los términos descartados por curaduría.
-- **Puntaje:** cada término toma su máximo TF-IDF entre respuestas y se devuelven los mejores (15 por defecto, hasta 50).
-
-Limitación: con `min_df=1`, un término que aparece en una sola respuesta puede encabezar la lista. Por eso la anonimización previa es obligatoria.
+- **Texto residual:** `_construir_residual_combinado` excluye los tokens consumidos tanto en la pasada lematizada como en la cruda para que ninguna habilidad ya reconocida escape al residuo.
+- **TF-IDF:** se aplica a ese residuo con unigramas y bigramas (`ngram_range=(1, 2)`) y `min_df=1`, operando directamente sobre la matriz dispersa CSR (`scipy.sparse`) sin expandirla en memoria densa.
+- **Filtrado:** se quitan las stopwords de encuesta (incluidas respuestas vacías como "ninguno", "no aplica" o "sin comentarios") y las variantes normalizadas de los términos descartados por curaduría, tanto en `TfidfVectorizer` como en el fallback en Python.
+- **Puntaje y orden:** se informa `score_tfidf` como el máximo TF-IDF L2 alcanzado entre respuestas, ordenando primero los términos recurrentes (`frecuencia_documentos >= 2`) y de mayor peso TF-IDF acumulado en el corpus para evitar que errores de tipeo aislados de una sola palabra encabecen la lista (15 por defecto, hasta 50).
 
 ### 7.5 Curaduría humana (IA-15)
 
@@ -155,15 +153,15 @@ La taxonomía curada es institucional y compartida por todas las sedes (`habilid
 
 ## 9. Comparativa temporal de habilidades (modelo 9)
 
-Para cada habilidad se calcula su porcentaje sobre las respuestas con al menos una habilidad en M0, M1 y M5, y el delta M1 − M0. La respuesta incluye `m0_pct`, `m1_pct` y `m5_pct`, y sus alias `m0_porcentaje`, `m1_porcentaje` y `m5_porcentaje` (IA-06). La tendencia se clasifica así:
+Para cada habilidad se calcula su porcentaje sobre las respuestas con al menos una habilidad en M0, M1 y M5, y el delta M1 − M0 (cuando ambos momentos tienen muestra). La respuesta incluye `m0_pct`, `m1_pct` y `m5_pct`, y sus alias `m0_porcentaje`, `m1_porcentaje` y `m5_porcentaje` (IA-06). La tendencia se evalúa únicamente entre momentos con muestra efectiva (`totales_con_habilidad > 0`), contemplando la evolución hacia M5 cuando M0→M1 permanece dentro de ± 4 puntos:
 
 | Tendencia | Condición |
 |---|---|
-| `emergente_en_m1` | sin menciones en M0 y con menciones en M1 |
-| `emergente_en_m5` | sin menciones en M0 ni en M1 y con menciones en M5 |
-| `crece` | delta ≥ 4 puntos porcentuales |
-| `decrece` | delta ≤ −4 puntos porcentuales |
-| `estable` | resto |
+| `emergente_en_m1` | con muestra en M0 y M1, sin menciones en M0 y con menciones en M1 |
+| `emergente_en_m5` | con muestra previa y en M5, sin menciones en M0 ni en M1 y con menciones en M5 |
+| `crece` | delta efectivo (M1 − M0, o evolución hacia M5 si M0→M1 es estable o falta un momento intermedio) ≥ 4 puntos porcentuales |
+| `decrece` | delta efectivo ≤ −4 puntos porcentuales |
+| `estable` | resto (incluido cuando solo un momento cuenta con encuestas cargadas) |
 
 ## 10. Modelo de análisis de empleabilidad (modelo 10)
 
@@ -174,15 +172,15 @@ Para cada habilidad se calcula su porcentaje sobre las respuestas con al menos u
 El modelo analiza, por programa, cómo se relacionan las condiciones de origen con la **situación laboral** y el **rango salarial** en un momento de seguimiento, a partir de la situación del egresado en un momento anterior.
 
 - **Horizontes:** M0 → M1 (1 año, por defecto) o M0 → M5 (5 años); el origen y el destino son parámetros del endpoint.
-- **Trayectoria:** un egresado identificado de la sede con medición en el momento de origen y en el de destino, y con estado laboral clasificable en ambos. No se exige que las dos mediciones sean de la misma cohorte.
-- **Mínimo:** 30 trayectorias (`UMBRAL_MINIMO_TRAYECTORIAS`). Con menos, la respuesta es `insuficiente_datos` y no se entrena ningún modelo.
-- **Filtros opcionales:** programa (comparado por su forma canónica) y cohorte (la trayectoria entra si el origen o el destino pertenece a esa cohorte).
+- **Trayectoria:** un egresado identificado de la sede con medición vigente (último intento) en el momento de origen y en el de destino, y con estado laboral clasificable en ambos. Se priorizan pares de la misma cohorte (`mo.anio == md.anio`), permitiendo cruces interanuales cuando los momentos se registraron en años distintos.
+- **Mínimo:** 30 trayectorias en la sede (`UMBRAL_MINIMO_TRAYECTORIAS`). Con menos, la respuesta es `insuficiente_datos` y no se entrena ningún modelo.
+- **Filtros opcionales:** cohorte (la trayectoria entra si el origen o el destino pertenece a esa cohorte) y programa (comparado por su forma canónica; el modelo se entrena con todas las trayectorias válidas de la sede y filtra las agregaciones resultantes al programa solicitado, evitando dejar sin análisis a carreras con menos de 30 egresados).
 
 ### 10.2 Variables
 
 | Variable | Origen | Codificación |
 |---|---|---|
-| Estado laboral inicial | Medición de origen | Ordinal: sin_empleo 0, estudiante 1, independiente 2, empleado 3 |
+| Estado laboral inicial | Medición de origen | One-hot (`est_orig_*`); su importancia se consolida bajo "Estado laboral inicial (M0)" |
 | Salario inicial | Medición de origen | SMLV numérico; 0 si no reporta |
 | Satisfacción académica | Medición de origen | Promedio 1-5; 3,0 si no hay respuesta |
 | Habilidades blandas | Texto abierto de origen | Número de detecciones de la taxonomía |
@@ -200,23 +198,24 @@ No se usan documento, nombres ni correo como variables (RNF-08, ADR-019); el doc
 ### 10.4 Entrenamiento
 
 - **Modelo de estado:** `GradientBoostingClassifier(n_estimators=50, max_depth=3, random_state=42)`.
-- **Balanceo de clases (Cost-Sensitive Learning, commit `46921d7`):**
+- **Balanceo de clases (Cost-Sensitive Learning, commit `46921d7`) y recalibración del prior:**
   - Peso de cada muestra: `w = balanced(y) ^ 0.65`, normalizado para que el promedio sea 1.
   - `balanced(y)` es el peso de scikit-learn, n / (k × n_clase). El exponente 0,65 suaviza la penalización de la clase mayoritaria.
   - Los pesos se aplican en el ajuste final, en cada pliegue de la validación cruzada y en el backtesting temporal.
+  - Para estimar las probabilidades por estado sin sobreestimar las clases minoritarias (`sin_empleo`), las probabilidades predichas en cada pliegue se recalibran al prior empírico mediante el teorema de Bayes (`P_cal(c|x) ∝ P_weighted(c|x) / w_c`, renormalizado a 1).
 - **Comparativa de algoritmos (IA-10):** también se evalúan Random Forest (`n_estimators=50`, `max_depth=5`, `class_weight="balanced"`) y Regresión Logística estandarizada (`class_weight="balanced"`). Es solo informativa: el modelo en producción es siempre Gradient Boosting, aunque otro obtenga mejores métricas.
-- **Modelo salarial:** `GradientBoostingClassifier(n_estimators=40, max_depth=3, random_state=42)`, sin balanceo. Solo se entrena si hay más de un rango.
+- **Modelo salarial:** `GradientBoostingClassifier(n_estimators=40, max_depth=3, random_state=42)`, sin balanceo (con estimaciones *out-of-fold* cuando cada rango tiene al menos 2 muestras; si todas las trayectorias pertenecen a un mismo rango, se asigna directamente ese rango observado).
 - **Determinismo:** con `random_state=42`, los mismos datos producen el mismo resultado.
 
 ### 10.5 Validación y métricas
 
 - **Validación cruzada estratificada:** `StratifiedKFold` con `n_splits = max(2, min(5, tamaño de la clase más pequeña))`, barajada y con semilla 42. Se informan **accuracy** (exactitud) y **F1 macro**, el promedio del F1 por clase, que es más honesto cuando hay desbalance.
-- **Matriz de confusión:** se calcula con el modelo final **sobre los mismos datos de entrenamiento**, así que es optimista. Las métricas válidas son las de validación cruzada.
-- **Importancia de variables:** `feature_importances_` del Gradient Boosting, en porcentaje. Se muestran las 8 primeras con nombres legibles.
+- **Matriz de confusión:** se construye con las predicciones *out-of-fold* de los pliegues de validación cruzada (y solo recurre al ajuste completo si alguna clase tiene menos de 2 observaciones), evitando el optimismo de evaluar sobre entrenamiento.
+- **Importancia de variables:** `feature_importances_` del Gradient Boosting ajustado en la muestra de la sede, en porcentaje. Se muestran las 8 primeras con nombres legibles.
 
 ### 10.6 Agregación por programa y semáforo de riesgo
 
-El modelo calcula la probabilidad de cada estado para cada trayectoria y la promedia por programa:
+El modelo toma las probabilidades *out-of-fold* calibradas de cada estado para cada trayectoria y las promedia por programa:
 
 | Nivel de riesgo | Probabilidad promedio de `sin_empleo` |
 |---|---|
@@ -248,7 +247,7 @@ Este backtesting entrena con las cohortes anteriores y evalúa sobre la cohorte 
 
 ### 10.9 Robustez de la sede (IA-08)
 
-`/api/ia/prediccion-benchmark-sedes` aplica el mismo modelo **solo a la sede del coordinador** (ADR-020). Devuelve sus trayectorias, la exactitud, la probabilidad promedio de empleo, los egresados en riesgo, el factor principal y la robustez. No compara con otras sedes.
+`/api/ia/prediccion-benchmark-sedes` aplica el mismo modelo **solo a la sede del coordinador** (ADR-020). Devuelve sus trayectorias, la exactitud, la probabilidad promedio de ocupación (`probabilidad_empleado + probabilidad_independiente`, ponderada por el número de egresados de cada programa), los egresados en riesgo, el factor principal y la robustez. No compara con otras sedes.
 
 ### 10.10 Cómo interpretar el resultado (y qué no afirmar)
 
@@ -264,11 +263,11 @@ En una presentación conviene hablar de **estimaciones** o **probabilidades esti
 
 | Caché | Alcance | Clave | Vigencia |
 |---|---|---|---|
-| `prediccion_model_cache` | Por worker | Sede (`tag_sede`), número y máximo id de mediciones, momentos y filtros | 300 s, 50 entradas |
-| `habilidades_cache` | Por worker | Firma de curadurías, sede, filtros y número de mediciones | 300 s, 100 entradas |
-| `_preprocesar_dual` y extracción por texto | Por worker | Texto | Hasta 16.384 textos |
+| `prediccion_model_cache` | Por worker | Sede y firma de curadurías (`tag_sede`), `COUNT(id)` y `MAX(id)` de mediciones, momentos y filtros | 300 s, 50 entradas |
+| `habilidades_cache` | Por worker | Firma de curadurías, sede, filtros, `COUNT(id)` y `MAX(id)` de mediciones | 300 s, 100 entradas |
+| `_preprocesar_dual` y extracción por texto | Por worker | Texto anonimizado | Hasta 16.384 textos |
 
-Hasta la auditoría 09, `ModelCache.set()` no guardaba ninguna entrada, así que estas cachés no tenían efecto; desde entonces funcionan. La primera consulta de cada worker tras un reinicio carga spaCy (unos 3 s) y preprocesa todas las respuestas abiertas (unos 3 ms por texto distinto). En la auditoría 08 tardó unos 40 s con 31.000 respuestas; en caliente responde en 2-7 s. Se recomienda calentar Analítica y Co-relaciones antes de una demostración.
+Los endpoints consultan primero en SQL únicamente `COUNT(id)` y `MAX(id)` (`_huella_mediciones_sql`); si hay acierto en caché, responden sin descargar los JSON de `mediciones.respuestas`. Al aprobar o revertir una curaduría se limpian tanto `habilidades_cache` como `prediccion_model_cache`. La primera consulta de cada worker tras un reinicio carga spaCy (unos 3 s) y preprocesa todas las respuestas abiertas (unos 3 ms por texto distinto). Se recomienda calentar Analítica y Co-relaciones antes de una demostración.
 
 ## 12. Cómo se verifica
 
