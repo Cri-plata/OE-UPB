@@ -34,10 +34,12 @@ from sklearn.utils.class_weight import compute_sample_weight
 
 from domain.models import Medicion, Egresado, Sede
 from application.indicadores import estado_laboral, salario
+from application.medicion_policy import seleccionar_intentos
 from application.ia_service import (
     extraer_habilidades_por_respuesta,
     TAXONOMIA_HABILIDADES_BRUTA,
     extraer_textos_libres_encuesta,
+    obtener_firma_curadurias,
     PATRONES_PREGUNTAS_ABIERTAS,
     PATRONES_EXCLUSION_PREGUNTAS,
 )
@@ -73,9 +75,12 @@ def _calcular_satisfaccion_promedio(respuestas: Optional[dict]) -> float:
     return float(np.mean(valores)) if valores else 3.0
 
 
-def _contar_habilidades(respuestas: Optional[dict]) -> Tuple[int, int]:
-    """Cuenta habilidades blandas y duras detectadas en respuestas abiertas."""
-    textos = _extraer_textos_libres(respuestas)
+def _contar_habilidades(
+    respuestas: Optional[dict],
+    datos_personales: Optional[List[str]] = None,
+) -> Tuple[int, int]:
+    """Cuenta habilidades blandas y duras detectadas en respuestas abiertas previamente anonimizadas."""
+    textos = _extraer_textos_libres(respuestas, datos_personales)
     blandas = 0
     duras = 0
     for t in textos:
@@ -100,6 +105,52 @@ def _categorizar_salario(valor_smlv: Optional[float], estado: str) -> str:
     return "> 4 SMLV"
 
 
+def _orden_medicion(m: Medicion) -> Tuple[int, int, int]:
+    """Orden descendente por cohorte, intento e id para elegir siempre el registro vigente más reciente."""
+    return (
+        int(getattr(m, "anio", 0) or 0),
+        int(getattr(m, "intento", 1) or 1),
+        int(getattr(m, "id", 0) or 0),
+    )
+
+
+def _seleccionar_par_longitudinal(
+    origenes: List[Medicion],
+    destinos: List[Medicion],
+    filtro_anio: Optional[int],
+) -> Optional[Tuple[Medicion, Medicion, str, str]]:
+    """
+    Elige el mejor par longitudinal (origen, destino) con estado laboral clasificable:
+      1. Respeta `filtro_anio` (el origen o el destino pertenece a la cohorte solicitada).
+      2. Prioriza pares de la misma cohorte (`mo.anio == md.anio`) antes que cruces interanuales.
+      3. Desempata por la medición más reciente (`_orden_medicion`).
+    """
+    candidatos_misma_cohorte = []
+    candidatos_cruzados = []
+
+    for mo in origenes:
+        eo = estado_laboral(mo.respuestas)
+        if not eo:
+            continue
+        for md in destinos:
+            if filtro_anio and (mo.anio != filtro_anio and md.anio != filtro_anio):
+                continue
+            ed = estado_laboral(md.respuestas)
+            if not ed:
+                continue
+            item = (mo, md, eo, ed)
+            if mo.anio == md.anio:
+                candidatos_misma_cohorte.append(item)
+            else:
+                candidatos_cruzados.append(item)
+
+    if candidatos_misma_cohorte:
+        return candidatos_misma_cohorte[0]
+    if candidatos_cruzados:
+        return candidatos_cruzados[0]
+    return None
+
+
 def extraer_trayectorias_longitudinales(
     mediciones: List[Medicion],
     egresados_dict: Dict[str, Egresado],
@@ -109,30 +160,28 @@ def extraer_trayectorias_longitudinales(
     filtro_anio: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Agrupa mediciones por egresado y empareja mediciones de momento_origen y momento_destino.
+    Agrupa mediciones vigentes (último intento) por egresado y empareja momento_origen y momento_destino.
     """
+    mediciones_vigentes = seleccionar_intentos(mediciones)
     por_egresado: Dict[str, List[Medicion]] = {}
-    for m in mediciones:
+    for m in mediciones_vigentes:
         if m.egresado_documento:
             por_egresado.setdefault(m.egresado_documento, []).append(m)
 
     filas: List[Dict[str, Any]] = []
 
     for doc, ms in por_egresado.items():
-        m_origen = next((m for m in ms if m.momento == momento_origen), None)
-        m_destino = next((m for m in ms if m.momento == momento_destino), None)
+        origenes = sorted((m for m in ms if m.momento == momento_origen), key=_orden_medicion, reverse=True)
+        destinos = sorted((m for m in ms if m.momento == momento_destino), key=_orden_medicion, reverse=True)
 
-        if not (m_origen and m_destino):
+        if not origenes or not destinos:
             continue
 
-        if filtro_anio and (m_origen.anio != filtro_anio and m_destino.anio != filtro_anio):
+        seleccion = _seleccionar_par_longitudinal(origenes, destinos, filtro_anio)
+        if seleccion is None:
             continue
 
-        e_origen = estado_laboral(m_origen.respuestas)
-        e_destino = estado_laboral(m_destino.respuestas)
-
-        if not (e_origen and e_destino):
-            continue
+        m_origen, m_destino, e_origen, e_destino = seleccion
 
         egr = egresados_dict.get(doc)
         prog_raw = (egr.programa if egr and egr.programa else "Otros").strip()
@@ -143,9 +192,14 @@ def extraer_trayectorias_longitudinales(
             if prog != filtro_canon and prog_raw != filtro_programa:
                 continue
 
+        datos_personales = (
+            [egr.numero_documento, egr.primer_nombre or "", egr.primer_apellido or ""]
+            if egr is not None
+            else [doc]
+        )
         sal_orig = salario(m_origen.respuestas) or 0.0
         sat_orig = _calcular_satisfaccion_promedio(m_origen.respuestas)
-        hb_orig, hd_orig = _contar_habilidades(m_origen.respuestas)
+        hb_orig, hd_orig = _contar_habilidades(m_origen.respuestas, datos_personales)
 
         sal_dest = salario(m_destino.respuestas)
         rango_dest = _categorizar_salario(sal_dest, e_destino)
@@ -168,24 +222,25 @@ def extraer_trayectorias_longitudinales(
 
 def preparar_matriz_features(df: pd.DataFrame) -> Tuple[np.ndarray, List[str], pd.DataFrame]:
     """
-    Construye la matriz de diseño numérica para scikit-learn con nombres legibles.
+    Construye la matriz de diseño numérica (float64) para scikit-learn con codificación One-Hot
+    tanto para el estado laboral inicial como para los programas principales.
     """
     df_proc = df.copy()
 
-    # Codificación ordinal de estado inicial
-    df_proc["estado_origen_num"] = df_proc["estado_origen"].map(lambda x: MAPA_ESTADO_NUM.get(x, 0))
+    # One-hot encoding de estado laboral inicial (evita imponer orden lineal artificial en modelos lineales)
+    df_estado = pd.get_dummies(df_proc["estado_origen"], prefix="est_orig", drop_first=False, dtype=float)
 
     # One-hot encoding de programas (top 8 + Otros)
     top_programas = df_proc["programa"].value_counts().head(8).index.tolist()
     df_proc["programa_agrupado"] = df_proc["programa"].apply(lambda p: p if p in top_programas else "Otros")
+    df_dummies = pd.get_dummies(df_proc["programa_agrupado"], prefix="prog", drop_first=False, dtype=float)
 
-    df_dummies = pd.get_dummies(df_proc["programa_agrupado"], prefix="prog", drop_first=False)
-    df_proc = pd.concat([df_proc, df_dummies], axis=1)
+    df_proc = pd.concat([df_proc, df_estado, df_dummies], axis=1)
 
+    columnas_estado = list(df_estado.columns)
     columnas_programa = list(df_dummies.columns)
 
-    feature_cols = [
-        "estado_origen_num",
+    feature_cols = columnas_estado + [
         "salario_origen",
         "satisfaccion_origen",
         "habs_blandas_origen",
@@ -193,11 +248,11 @@ def preparar_matriz_features(df: pd.DataFrame) -> Tuple[np.ndarray, List[str], p
         "anio_origen",
     ] + columnas_programa
 
-    # Llenar cualquier valor nulo restante
+    # Llenar cualquier valor nulo restante y asegurar matriz float64 homogénea
     for col in feature_cols:
-        df_proc[col] = df_proc[col].fillna(0)
+        df_proc[col] = df_proc[col].fillna(0.0).astype(float)
 
-    X = df_proc[feature_cols].values
+    X = df_proc[feature_cols].to_numpy(dtype=np.float64)
     return X, feature_cols, df_proc
 
 
@@ -217,6 +272,45 @@ def calcular_pesos_balanceados(y: np.ndarray, factor_suavizado: float = 0.65) ->
     return raw_weights
 
 
+def _recalibrar_probabilidades_pesos(
+    probs: np.ndarray,
+    clases_modelo: List[str],
+    y_referencia: np.ndarray,
+    clases_objetivo: List[str],
+    factor_suavizado: float = 0.65,
+) -> np.ndarray:
+    """
+    Corrige el desplazamiento del prior inducido por `sample_weight` mediante el teorema de Bayes:
+    P_cal(Y=c | x) ∝ P_weighted(Y=c | x) / w_c, renormalizando las probabilidades a 1.0 por fila.
+    Evita inflar artificialmente `probabilidad_sin_empleo` y disparar falsas alertas de riesgo.
+    """
+    n_muestras = probs.shape[0]
+    n_clases_obj = len(clases_objetivo)
+    if n_muestras == 0 or n_clases_obj == 0:
+        return np.zeros((n_muestras, n_clases_obj), dtype=np.float64)
+
+    conteos = Counter(y_referencia)
+    n_ref = len(y_referencia)
+    k_ref = max(len(conteos), 1)
+
+    pesos_por_clase: Dict[str, float] = {}
+    for clase, cnt in conteos.items():
+        w_raw = n_ref / (k_ref * max(cnt, 1))
+        pesos_por_clase[str(clase)] = float(w_raw ** factor_suavizado) if factor_suavizado != 1.0 else float(w_raw)
+
+    idx_objetivo = {c: idx for idx, c in enumerate(clases_objetivo)}
+    alineadas = np.zeros((n_muestras, n_clases_obj), dtype=np.float64)
+
+    for col_idx, clase in enumerate(clases_modelo):
+        c_str = str(clase)
+        if c_str in idx_objetivo:
+            w_c = max(pesos_por_clase.get(c_str, 1.0), 1e-12)
+            alineadas[:, idx_objetivo[c_str]] = probs[:, col_idx] / w_c
+
+    sumas = alineadas.sum(axis=1, keepdims=True)
+    return np.where(sumas > 0, alineadas / sumas, 1.0 / n_clases_obj)
+
+
 def entrenar_evaluar_modelo(
     X: np.ndarray,
     y: np.ndarray,
@@ -224,9 +318,10 @@ def entrenar_evaluar_modelo(
 ) -> Dict[str, Any]:
     """
     Aplica GradientBoostingClassifier con calibración adaptativa contra desbalance de clases (Cost-Sensitive Learning),
-    validación cruzada estratificada y evaluación comparativa multi-algoritmo (IA-10).
+    validación cruzada estratificada, matriz de confusión y probabilidades out-of-fold calibradas, y comparativa IA-10.
     """
     clase_counts = Counter(y)
+    labels = sorted(list(clase_counts.keys()))
     min_count = min(clase_counts.values()) if clase_counts else 0
     n_splits = max(2, min(5, min_count))
     sample_weights = calcular_pesos_balanceados(y, factor_suavizado=0.65)
@@ -242,17 +337,23 @@ def entrenar_evaluar_modelo(
     clf_produccion = None
     acc_prod = 0.0
     f1_prod = 0.0
+    oof_preds_prod: Optional[np.ndarray] = None
+    oof_probs_cal_prod: Optional[np.ndarray] = None
 
     for nombre, estimator in candidatos:
         t0 = time.perf_counter()
+        es_gb = (nombre == "Gradient Boosting")
         if n_splits >= 2 and len(clase_counts) > 1:
             cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
             try:
                 acc_folds = []
                 f1_folds = []
+                oof_preds = np.empty(len(y), dtype=object) if es_gb else None
+                oof_probs = np.zeros((len(y), len(labels)), dtype=np.float64) if es_gb else None
+
                 for tr_idx, te_idx in cv.split(X, y):
                     est_fold = sklearn.base.clone(estimator)
-                    if nombre == "Gradient Boosting":
+                    if es_gb:
                         sw_fold = calcular_pesos_balanceados(y[tr_idx], factor_suavizado=0.65)
                         est_fold.fit(X[tr_idx], y[tr_idx], sample_weight=sw_fold)
                     else:
@@ -260,10 +361,21 @@ def entrenar_evaluar_modelo(
                     preds_fold = est_fold.predict(X[te_idx])
                     acc_folds.append(accuracy_score(y[te_idx], preds_fold))
                     f1_folds.append(f1_score(y[te_idx], preds_fold, average="macro"))
+
+                    if es_gb and oof_preds is not None and oof_probs is not None:
+                        oof_preds[te_idx] = preds_fold
+                        probs_raw = est_fold.predict_proba(X[te_idx])
+                        oof_probs[te_idx] = _recalibrar_probabilidades_pesos(
+                            probs_raw, list(est_fold.classes_), y[tr_idx], labels, factor_suavizado=0.65
+                        )
+
                 m_acc = float(np.mean(acc_folds))
                 m_f1 = float(np.mean(f1_folds))
+                if es_gb:
+                    oof_preds_prod = oof_preds
+                    oof_probs_cal_prod = oof_probs
             except Exception:
-                if nombre == "Gradient Boosting":
+                if es_gb:
                     estimator.fit(X, y, sample_weight=sample_weights)
                 else:
                     estimator.fit(X, y)
@@ -271,7 +383,7 @@ def entrenar_evaluar_modelo(
                 m_acc = float(accuracy_score(y, preds))
                 m_f1 = float(f1_score(y, preds, average="macro"))
         else:
-            if nombre == "Gradient Boosting":
+            if es_gb:
                 estimator.fit(X, y, sample_weight=sample_weights)
             else:
                 estimator.fit(X, y)
@@ -280,29 +392,28 @@ def entrenar_evaluar_modelo(
             m_f1 = float(f1_score(y, preds, average="macro"))
         t_elapsed = round((time.perf_counter() - t0) * 1000, 1)
 
-        # Ajuste final en toda la muestra
-        if nombre == "Gradient Boosting":
+        # Ajuste final en toda la muestra (para importancias de factores e inferencia general)
+        if es_gb:
             estimator.fit(X, y, sample_weight=sample_weights)
         else:
             estimator.fit(X, y)
-        es_seleccionado = (nombre == "Gradient Boosting")
 
         comparativa_algoritmos.append({
             "algoritmo": nombre,
             "accuracy": round(m_acc * 100, 1),
             "f1_score": round(m_f1, 3),
             "tiempo_ms": t_elapsed,
-            "seleccionado": es_seleccionado,
+            "seleccionado": es_gb,
         })
 
-        if es_seleccionado:
+        if es_gb:
             clf_produccion = estimator
             acc_prod = m_acc
             f1_prod = m_f1
 
     clf = clf_produccion if clf_produccion else candidatos[0][1]
 
-    # Importancia de features con nombres legibles
+    # Importancia de features consolidando dummies de estado inicial en un único factor legible
     nombres_legibles = {
         "estado_origen_num": "Estado laboral inicial (M0)",
         "salario_origen": "Nivel salarial inicial",
@@ -311,28 +422,41 @@ def entrenar_evaluar_modelo(
         "habs_duras_origen": "Habilidades técnicas/duras",
         "anio_origen": "Año de graduación / Cohorte",
     }
-    
-    importancias_raw = list(zip(feature_cols, clf.feature_importances_))
-    importancias_raw.sort(key=lambda x: x[1], reverse=True)
 
-    importancias_limpias = []
-    for f, imp in importancias_raw:
-        if f.startswith("prog_"):
-            nombre = f"Programa: {f.replace('prog_', '').replace('_', ' ').title()}"
+    acumulado_factores: Dict[str, float] = {}
+    for f, imp in zip(feature_cols, clf.feature_importances_):
+        if f.startswith("est_orig_"):
+            nombre_f = "Estado laboral inicial (M0)"
+        elif f.startswith("prog_"):
+            nombre_f = f"Programa: {f.replace('prog_', '').replace('_', ' ').title()}"
         else:
-            nombre = nombres_legibles.get(f, f)
-        importancias_limpias.append({
-            "factor": nombre,
-            "importancia": round(float(imp) * 100, 1),
-        })
+            nombre_f = nombres_legibles.get(f, f)
+        acumulado_factores[nombre_f] = acumulado_factores.get(nombre_f, 0.0) + float(imp)
 
-    # Matriz de confusión
-    labels = sorted(list(set(y)))
-    cm = confusion_matrix(y, clf.predict(X), labels=labels).tolist()
+    importancias_ordenadas = sorted(acumulado_factores.items(), key=lambda x: x[1], reverse=True)
+    importancias_limpias = [
+        {"factor": nombre_f, "importancia": round(imp_total * 100, 1)}
+        for nombre_f, imp_total in importancias_ordenadas
+    ]
+
+    # Matriz de confusión y probabilidades: usar predicciones out-of-fold cuando están disponibles
+    preds_cm = oof_preds_prod if oof_preds_prod is not None else clf.predict(X)
+    cm = confusion_matrix(y, preds_cm, labels=labels).tolist()
+
+    if oof_probs_cal_prod is not None:
+        probs_calibradas = oof_probs_cal_prod
+        clases_probs = labels
+    else:
+        probs_calibradas = _recalibrar_probabilidades_pesos(
+            clf.predict_proba(X), list(clf.classes_), y, labels, factor_suavizado=0.65
+        )
+        clases_probs = labels
 
     return {
         "modelo": clf,
         "clases": list(clf.classes_),
+        "clases_probs": clases_probs,
+        "probs_calibradas": probs_calibradas,
         "accuracy": round(acc_prod * 100, 1),
         "f1_score": round(f1_prod, 3),
         "importancia_factores": importancias_limpias[:8],
@@ -429,12 +553,17 @@ def agregar_predicciones_por_programa(
     modelo_estado: GradientBoostingClassifier,
     clases_estado: List[str],
     modelo_salario: Optional[GradientBoostingClassifier] = None,
+    probs_estado_precalculadas: Optional[np.ndarray] = None,
+    preds_salario_precalculadas: Optional[List[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], int, List[Dict[str, Any]]]:
     """
     Agrupa las estimaciones por programa académico, calcula semáforo de riesgo y alertas.
     """
-    probs_estado = modelo_estado.predict_proba(X)
-    preds_salario = modelo_salario.predict(X) if modelo_salario else ["No proyectado"] * len(X)
+    probs_estado = probs_estado_precalculadas if probs_estado_precalculadas is not None else modelo_estado.predict_proba(X)
+    if preds_salario_precalculadas is not None:
+        preds_salario = preds_salario_precalculadas
+    else:
+        preds_salario = list(modelo_salario.predict(X)) if modelo_salario else ["No proyectado"] * len(X)
 
     # Índices de clases
     idx_empleado = clases_estado.index("empleado") if "empleado" in clases_estado else None
@@ -596,6 +725,73 @@ def calcular_indicadores_robustez(
     }
 
 
+def construir_tag_cache_sede(sede_id: Optional[int], firma_curadurias: Optional[str] = None) -> str:
+    """Construye la etiqueta de aislamiento por sede y versión de taxonomía curada para la caché."""
+    firma = firma_curadurias if firma_curadurias is not None else obtener_firma_curadurias()
+    return f"sede_{sede_id or 0}_cur_{firma}"
+
+
+def _filtrar_resultado_por_programa(base_resultado: Dict[str, Any], filtro_programa: str) -> Dict[str, Any]:
+    """Filtra las estimaciones agregadas por programa preservando el modelo entrenado con toda la sede."""
+    filtro_canon = canonizar_programa(filtro_programa)
+    progs_filtrados = [
+        p for p in base_resultado.get("predicciones_programas", [])
+        if p["programa"] == filtro_canon
+        or p["programa"] == filtro_programa
+        or canonizar_programa(p["programa"]) == filtro_canon
+    ]
+    alertas_filtradas = [
+        a for a in base_resultado.get("alertas_riesgo", [])
+        if a["programa"] == filtro_canon
+        or a["programa"] == filtro_programa
+        or canonizar_programa(a["programa"]) == filtro_canon
+    ]
+    res = dict(base_resultado)
+    res["predicciones_programas"] = progs_filtrados
+    res["alertas_riesgo"] = alertas_filtradas
+    res["programas_analizados"] = len(progs_filtrados)
+    res["total_trayectorias"] = sum(p["total_egresados"] for p in progs_filtrados)
+    res["egresados_en_riesgo"] = sum(
+        p["total_egresados"] for p in progs_filtrados if p["nivel_riesgo"] == "Alto"
+    )
+    return res
+
+
+def _estimar_rangos_salariales(
+    X: np.ndarray,
+    y_salario: np.ndarray,
+) -> Tuple[Optional[GradientBoostingClassifier], List[str]]:
+    """Entrena el clasificador secundario de rango salarial con predicciones out-of-fold cuando es viable."""
+    if len(y_salario) == 0:
+        return None, []
+    clases_unicas = set(y_salario)
+    if len(clases_unicas) <= 1:
+        return None, [str(y_salario[0])] * len(X)
+
+    clf_salario = GradientBoostingClassifier(n_estimators=40, max_depth=3, random_state=42)
+    conteos = Counter(y_salario)
+    min_cnt = min(conteos.values())
+    preds_oof: Optional[List[str]] = None
+
+    if min_cnt >= 2:
+        n_splits = max(2, min(5, min_cnt))
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        try:
+            arr_oof = np.empty(len(y_salario), dtype=object)
+            for tr_idx, te_idx in cv.split(X, y_salario):
+                est_s = sklearn.base.clone(clf_salario)
+                est_s.fit(X[tr_idx], y_salario[tr_idx])
+                arr_oof[te_idx] = est_s.predict(X[te_idx])
+            preds_oof = [str(v) for v in arr_oof]
+        except Exception:
+            preds_oof = None
+
+    clf_salario.fit(X, y_salario)
+    if preds_oof is None:
+        preds_oof = [str(v) for v in clf_salario.predict(X)]
+    return clf_salario, preds_oof
+
+
 def predecir_empleabilidad_servicio(
     mediciones: List[Medicion],
     egresados: List[Egresado],
@@ -604,17 +800,23 @@ def predecir_empleabilidad_servicio(
     filtro_programa: Optional[str] = None,
     filtro_anio: Optional[int] = None,
     sede_id: Optional[int] = None,
+    huella_sql: Optional[Tuple[int, int]] = None,
+    firma_curadurias: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Punto de entrada principal para el router /api/ia/prediccion-empleabilidad.
+    Entrena el modelo sobre todas las trayectorias longitudinales de la sede (>= 30) y aplica
+    `filtro_programa` sobre las estimaciones agregadas para no bloquear carreras con < 30 egresados.
     """
-    egresados_dict = {e.numero_documento: e for e in egresados}
-    mediciones_count = len(mediciones)
-    max_medicion_id = max((m.id for m in mediciones), default=0)
+    if huella_sql is not None:
+        mediciones_count, max_medicion_id = huella_sql
+    else:
+        mediciones_count = len(mediciones)
+        max_medicion_id = max((m.id for m in mediciones), default=0)
 
-    # IA-09 / IA-AUD-02: Verificación de cache en memoria con aislamiento por sede
+    # IA-09 / IA-AUD-02: Verificación de cache en memoria con aislamiento por sede y firma de curadurías
     s_id = sede_id if sede_id is not None else (getattr(mediciones[0], "sede_id", 0) if mediciones else 0)
-    tag_sede = f"sede_{s_id}"
+    tag_sede = construir_tag_cache_sede(s_id, firma_curadurias)
 
     cached_result = prediccion_model_cache.get(
         mediciones_count=mediciones_count,
@@ -628,24 +830,58 @@ def predecir_empleabilidad_servicio(
     if cached_result is not None:
         return cached_result
 
+    # Si se solicitó un programa específico y el modelo global de la sede ya está en caché, filtrar en memoria
+    if filtro_programa:
+        base_cached = prediccion_model_cache.get(
+            mediciones_count=mediciones_count,
+            max_medicion_id=max_medicion_id,
+            momento_origen=momento_origen,
+            momento_destino=momento_destino,
+            filtro_programa=None,
+            filtro_anio=filtro_anio,
+            extra_tag=tag_sede,
+        )
+        if base_cached is not None and base_cached.get("estado") == "exitoso":
+            filtrado = _filtrar_resultado_por_programa(base_cached, filtro_programa)
+            prediccion_model_cache.set(
+                mediciones_count=mediciones_count,
+                max_medicion_id=max_medicion_id,
+                momento_origen=momento_origen,
+                momento_destino=momento_destino,
+                filtro_programa=filtro_programa,
+                filtro_anio=filtro_anio,
+                data=filtrado,
+                extra_tag=tag_sede,
+            )
+            return filtrado
+
+    egresados_dict = {e.numero_documento: e for e in egresados}
+
+    # Extraer todas las trayectorias de la sede para el horizonte/cohorte
     trayectorias = extraer_trayectorias_longitudinales(
         mediciones=mediciones,
         egresados_dict=egresados_dict,
         momento_origen=momento_origen,
         momento_destino=momento_destino,
-        filtro_programa=filtro_programa,
+        filtro_programa=None,
         filtro_anio=filtro_anio,
     )
 
     if len(trayectorias) < UMBRAL_MINIMO_TRAYECTORIAS:
+        conteo_reportado = len(trayectorias)
+        if filtro_programa:
+            f_canon = canonizar_programa(filtro_programa)
+            conteo_reportado = sum(
+                1 for t in trayectorias if t["programa"] == f_canon or t["programa"] == filtro_programa
+            )
         return {
             "estado": "insuficiente_datos",
             "mensaje": (
-                f"Se identificaron {len(trayectorias)} trayectorias longitudinales entre Momento {momento_origen} "
+                f"Se identificaron {len(trayectorias)} trayectorias longitudinales en la sede entre Momento {momento_origen} "
                 f"y Momento {momento_destino}. Se requiere un mínimo de {UMBRAL_MINIMO_TRAYECTORIAS} trayectorias "
                 "para garantizar significancia estadística y evitar sobreajuste."
             ),
-            "total_trayectorias": len(trayectorias),
+            "total_trayectorias": conteo_reportado,
             "precision_modelo": 0.0,
             "f1_score": 0.0,
             "programas_analizados": 0,
@@ -691,18 +927,16 @@ def predecir_empleabilidad_servicio(
 
     # Entrenar modelo secundario para rango salarial
     y_salario = df["rango_salarial_destino"].values
-    modelo_salario = None
-    if len(set(y_salario)) > 1:
-        clf_salario = GradientBoostingClassifier(n_estimators=40, max_depth=3, random_state=42)
-        clf_salario.fit(X, y_salario)
-        modelo_salario = clf_salario
+    modelo_salario, preds_salario = _estimar_rangos_salariales(X, y_salario)
 
     predicciones_prog, total_riesgo, alertas = agregar_predicciones_por_programa(
         df=df,
         X=X,
         modelo_estado=eval_estado["modelo"],
-        clases_estado=eval_estado["clases"],
+        clases_estado=eval_estado["clases_probs"],
         modelo_salario=modelo_salario,
+        probs_estado_precalculadas=eval_estado["probs_calibradas"],
+        preds_salario_precalculadas=preds_salario,
     )
 
     # IA-13: Semáforo de robustez estadística
@@ -721,7 +955,7 @@ def predecir_empleabilidad_servicio(
         accuracy_cv=eval_estado["accuracy"],
     )
 
-    resultado = {
+    resultado_sede = {
         "estado": "exitoso",
         "mensaje": "Modelo de análisis entrenado y validado satisfactoriamente con GradientBoostingClassifier y balanceo adaptativo de clases.",
         "estrategia_balanceo": "Ponderación adaptativa de clases activa (Cost-Sensitive Learning)",
@@ -739,19 +973,33 @@ def predecir_empleabilidad_servicio(
         "validacion_temporal": val_temporal,
     }
 
-    # IA-09 / IA-AUD-02: Guardar en cache con aislamiento de sede
+    # IA-09 / IA-AUD-02: Guardar modelo completo de la sede en cache
     prediccion_model_cache.set(
         mediciones_count=mediciones_count,
         max_medicion_id=max_medicion_id,
         momento_origen=momento_origen,
         momento_destino=momento_destino,
-        filtro_programa=filtro_programa,
+        filtro_programa=None,
         filtro_anio=filtro_anio,
-        data=resultado,
+        data=resultado_sede,
         extra_tag=tag_sede,
     )
 
-    return resultado
+    if filtro_programa:
+        resultado_filtrado = _filtrar_resultado_por_programa(resultado_sede, filtro_programa)
+        prediccion_model_cache.set(
+            mediciones_count=mediciones_count,
+            max_medicion_id=max_medicion_id,
+            momento_origen=momento_origen,
+            momento_destino=momento_destino,
+            filtro_programa=filtro_programa,
+            filtro_anio=filtro_anio,
+            data=resultado_filtrado,
+            extra_tag=tag_sede,
+        )
+        return resultado_filtrado
+
+    return resultado_sede
 
 
 def generar_excel_prediccion(resultado: Dict[str, Any]) -> io.BytesIO:
@@ -863,17 +1111,19 @@ def benchmark_sedes_servicio(
     egresados: List[Egresado],
     momento_origen: int = 0,
     momento_destino: int = 1,
+    huella_por_sede: Optional[Dict[int, Tuple[int, int]]] = None,
+    firma_curadurias: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Evalúa la robustez del modelo de análisis por sede (IA-08); el router solo le pasa la sede del JWT (ADR-020).
     """
-    egresados_dict = {e.numero_documento: e for e in egresados}
     benchmark = []
 
     for s in sedes_info:
         s_id = s["id"]
         s_nombre = s["nombre"]
         meds = mediciones_por_sede.get(s_id, [])
+        huella = huella_por_sede.get(s_id) if huella_por_sede else None
 
         res = predecir_empleabilidad_servicio(
             mediciones=meds,
@@ -881,13 +1131,24 @@ def benchmark_sedes_servicio(
             momento_origen=momento_origen,
             momento_destino=momento_destino,
             sede_id=s_id,
+            huella_sql=huella,
+            firma_curadurias=firma_curadurias,
         )
 
         if res["estado"] == "exitoso":
             progs = res.get("predicciones_programas", [])
-            avg_empleo = round(
-                sum(p["probabilidad_empleado"] for p in progs) / len(progs), 1
-            ) if progs else 0.0
+            total_egr_sede = sum(p.get("total_egresados", 0) for p in progs)
+            if total_egr_sede > 0:
+                avg_empleo = round(
+                    sum(
+                        (p.get("probabilidad_empleado", 0.0) + p.get("probabilidad_independiente", 0.0))
+                        * p.get("total_egresados", 0)
+                        for p in progs
+                    ) / total_egr_sede,
+                    1,
+                )
+            else:
+                avg_empleo = 0.0
             factor_top = res["importancia_factores"][0]["factor"] if res.get("importancia_factores") else "N/A"
 
             benchmark.append({
